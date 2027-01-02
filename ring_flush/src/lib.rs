@@ -599,7 +599,8 @@ impl<'a, T: Send> Flusher<'a, T> {
     // Steps 1, 3 and 4: seal, drain, reset. `TlsBuffer::drain` empties the
     // buffer as the iterator drops, so the reset is not a separate statement
     // that could be reordered above the push.
-    let (Ok(count) | Err((count, _))) = self.producer.try_push_batch(&mut self.buffer.drain());
+    let (Ok(outcome) | Err((outcome, _))) = self.producer.try_push_batch(&mut self.buffer.drain());
+    let count = outcome.kept();
 
     // `count < staged` is not asserted here, and the omission is deliberate.
     // It is reachable only by violating this crate's contract, with a second

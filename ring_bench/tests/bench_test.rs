@@ -93,8 +93,10 @@ fn roomy() -> Workload {
 }
 
 /// 256 records into 16 slots, where every candidate drops by a different mechanism.
+///
+/// The dropping policy is opt-in; the bare config now defaults to `Fail`.
 fn cramped() -> Workload {
-  Workload::new(RingConfig::new(16).unwrap())
+  Workload::new(RingConfig::new(16).unwrap().with_overflow(OverflowPolicy::DropNewest))
     .with_records_per_producer(256)
     .unwrap()
     .with_batch(32)
@@ -408,27 +410,29 @@ fn a_cramped_run_drops_and_the_drop_is_counted_from_the_drain() {
   assert!(staged.conserved());
 }
 
-/// A `DropNewest` ring reports successes for records it did not keep.
+/// A `DropNewest` ring reports outcomes for records it did not keep.
 ///
-/// The finding that reshaped this crate. `OverflowPolicy::default()` is
-/// `DropNewest`, so a bare `RingConfig::new( n )`, the form the family's own
-/// documentation uses everywhere, produces a ring whose `try_push` returns
-/// `Ok` for a discarded record. The first working version of this harness
-/// counted those `Ok`s and reported `contract_ring` as **lossless at 256
-/// records in a 16-slot ring**.
+/// The finding that reshaped this crate. Under `OverflowPolicy::DropNewest` a
+/// full ring answers `Ok(PushOutcome::DroppedIncoming)` for a discarded
+/// record. The first working version of this harness counted every `Ok` and
+/// reported `contract_ring` as **lossless at 256 records in a 16-slot ring**.
 ///
 /// It would also have reported it as *fast*, and correctly, because discarding
 /// is the cheapest thing a queue can do. So the failure mode is the harness
 /// recommending the candidate that threw the workload away, not just a wrong
 /// number in a column. That is the verdict this crate exists to make
 /// trustworthy, which is why this test asserts it rather than noting it.
+///
+/// The dropping policy is now opt-in (`OverflowPolicy::Fail` is the default),
+/// so this fixture sets it explicitly. The harness still reports `offered()`
+/// as its `reported` column to keep the silent-loss reading visible.
 #[test]
 fn a_dropnewest_ring_reports_successes_it_did_not_keep() {
   let workload = cramped();
   assert_eq!(
     workload.config().overflow(),
     OverflowPolicy::DropNewest,
-    "the default policy, which nobody in this test set",
+    "the fixture opts into the dropping policy",
   );
 
   let through_the_factory = run(Candidate::ContractRing, &workload).unwrap();
@@ -1335,7 +1339,7 @@ fn every_drained_record_decodes_to_a_producer_the_workload_describes() {
 ///
 /// The measured case for what a producer that outruns a consumer should do and
 /// what a harness must not do with the records that get dropped. `ContractRing`
-/// and `OffTheShelf` report `Ok` for 256 records into a 16-slot `DropNewest`
+/// and `OffTheShelf` report 256 offered outcomes into a 16-slot `DropNewest`
 /// ring and keep 16, which is the "Ok is not kept" trap. If the table folded
 /// `reported` instead of `received` it would count 256 phantom writes the ring
 /// never took. It folds `received`, so the table is exactly as correct as the
@@ -1349,7 +1353,7 @@ fn the_overflow_gap_never_reaches_the_accumulator_table() {
   assert_eq!(
     through_the_factory.reported(),
     256,
-    "contract_ring still reports Ok for a discard"
+    "contract_ring still reports an Ok outcome for a discard"
   );
   assert_eq!(through_the_factory.received(), 16, "the ring holds 16");
   assert_eq!(
@@ -1361,7 +1365,7 @@ fn the_overflow_gap_never_reaches_the_accumulator_table() {
   #[cfg(feature = "crossbeam")]
   {
     let off_the_shelf = run(Candidate::OffTheShelf, &workload).unwrap();
-    assert_eq!(off_the_shelf.reported(), 256, "off_the_shelf still reports Ok for a discard");
+    assert_eq!(off_the_shelf.reported(), 256, "off_the_shelf still reports an Ok outcome for a discard");
     assert_eq!(off_the_shelf.received(), 16, "the ring holds 16");
     assert_eq!(
       off_the_shelf.table().cells()[0],

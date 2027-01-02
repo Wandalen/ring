@@ -42,12 +42,16 @@
 //!
 //! # What a push *reported* is not what the ring *kept*
 //!
-//! `OverflowPolicy::default()` is `DropNewest`, so a bare `RingConfig::new( n )`
-//! configures a ring on which `try_push` returns `Ok` for a record it discarded.
-//! This harness counted those `Ok`s as accepted records in its first working
-//! version, and [`Candidate::ContractRing`] reported **256 successes into a
-//! 16-slot ring**. The run looked lossless, kept 6% of the workload, and was
-//! fast, because discarding is the cheapest thing a queue can do.
+//! Under `OverflowPolicy::DropNewest` a full ring returns
+//! `Ok(PushOutcome::DroppedIncoming)` for a record it discarded. This harness
+//! once counted those `Ok`s as accepted records in its first working version,
+//! and [`Candidate::ContractRing`] reported **256 successes into a 16-slot
+//! ring**. The run looked lossless, kept 6% of the workload, and was fast,
+//! because discarding is the cheapest thing a queue can do.
+//!
+//! [`Outcome::reported`] here is the batch outcome's `offered()` count: what
+//! the API answered `Ok` to, including `DroppedIncoming`. (**Not** `kept()`;
+//! the point of the column is to preserve the old reported-vs-received gap.)
 //!
 //! So [`Outcome::received`] is drained from the ring and is the only number
 //! treated as truth. [`Outcome::reported`] keeps what the API claimed, and the
@@ -59,7 +63,11 @@
 //!
 //! The trap is "Ok does not mean kept under `DropNewest`", and this crate is
 //! where it was paid for. The trap corrupts a *verdict*, not a record, and the
-//! verdict is what this crate exists to produce.
+//! verdict is what this crate exists to produce. The `PushOutcome` now names a
+//! dropped incoming record explicitly, so the harness could use `kept()`; it
+//! deliberately keeps `offered()` in `reported` so the silent-loss measurement
+//! stays visible. Under the now-default `OverflowPolicy::Fail`, a bare config
+//! never produces this gap.
 //!
 //! # The Contract door imposes a producer ceiling the data structures do not
 //!
@@ -576,7 +584,7 @@ fn destination_of(workload: &Workload, record: Record) -> (usize, i64) {
 /// expensive lesson: [`offered`](Self::offered) is what the workload asked for,
 /// [`reported`](Self::reported) is what the write API said it took, and
 /// [`received`](Self::received) is what the drain actually produced. Under the
-/// default `DropNewest` policy the second can exceed the third by two orders of
+/// opt-in `DropNewest` policy the second can exceed the third by two orders of
 /// magnitude, so every derived judgement here is computed from `received`:
 /// losslessness, drops, and fastest.
 #[derive(Debug)]
@@ -613,8 +621,9 @@ impl Outcome {
   /// How many the write API said it took.
   ///
   /// **Not evidence a record was kept.** Under `OverflowPolicy::DropNewest` a
-  /// full ring returns `Ok` for a record it discarded, so this is an upper
-  /// bound on what landed and nothing more. Published because the gap against
+  /// full ring returns `Ok(PushOutcome::DroppedIncoming)` for a record it
+  /// discarded, and this count includes it, so this is an upper bound on what
+  /// landed and nothing more. Published because the gap against
   /// [`received`](Self::received) is itself a measurement; see
   /// [`silently_discarded`](Self::silently_discarded).
   #[must_use]
@@ -707,8 +716,8 @@ impl Outcome {
   ///
   /// The eligibility test for [`Comparison::fastest`]. It is computed from
   /// [`received`](Self::received) rather than [`reported`](Self::reported),
-  /// because a `DropNewest` ring reports success for every record it is given,
-  /// no matter how small the ring is.
+  /// because a `DropNewest` ring answers `Ok(PushOutcome::DroppedIncoming)` for
+  /// every record it is given, no matter how small the ring is.
   #[must_use]
   pub const fn is_lossless(&self) -> bool {
     self.received == self.offered
@@ -995,8 +1004,8 @@ fn run_contract_ring(workload: &Workload) -> Result<(usize, Vec<Record>, u128), 
   while next < workload.records_per_producer() {
     let end = usize::min(next + workload.batch(), workload.records_per_producer());
     let mut records = next as Record..end as Record;
-    let (Ok(pushed) | Err((pushed, _))) = producer.try_push_batch(&mut records);
-    reported += pushed;
+    let (Ok(outcome) | Err((outcome, _))) = producer.try_push_batch(&mut records);
+    reported += outcome.offered();
     next = end;
   }
   let write_nanos = started.elapsed().as_nanos();
@@ -1140,8 +1149,8 @@ fn run_off_the_shelf(workload: &Workload) -> Result<(usize, Vec<Record>, u128), 
   while next < workload.records_per_producer() {
     let end = usize::min(next + workload.batch(), workload.records_per_producer());
     let mut records = next as Record..end as Record;
-    let (Ok(pushed) | Err((pushed, _))) = producer.try_push_batch(&mut records);
-    reported += pushed;
+    let (Ok(outcome) | Err((outcome, _))) = producer.try_push_batch(&mut records);
+    reported += outcome.offered();
     next = end;
   }
   let write_nanos = started.elapsed().as_nanos();

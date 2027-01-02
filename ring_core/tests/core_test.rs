@@ -40,7 +40,7 @@
 
 use ring_config::RingConfig;
 use ring_core::{Backend, Ring};
-use ring_types::{OverflowPolicy, RingError};
+use ring_types::{OverflowPolicy, PushBatchOutcome, PushOutcome, RingError};
 
 /// The backends this build has.
 ///
@@ -344,7 +344,7 @@ fn a_refused_record_comes_back_on_every_backend() {
   }
 }
 
-/// Under `DropNewest`, a full ring discards the record and reports success.
+/// Under `DropNewest`, a full ring discards the record and reports the drop.
 #[test]
 fn drop_newest_discards_the_incoming_record_without_an_error() {
   const CAPACITY: usize = 2;
@@ -355,7 +355,12 @@ fn drop_newest_discards_the_incoming_record_without_an_error() {
     let (mut producer, mut consumer) = ends.split();
 
     for record in 0..10 {
-      assert!(producer.try_push(record).is_ok(), "{backend:?} refused under DropNewest");
+      let outcome = producer.try_push(record).unwrap_or_else(|_| panic!("{backend:?} refused under DropNewest"));
+      if record < CAPACITY as u32 {
+        assert_eq!(outcome, PushOutcome::Stored, "{backend:?} at {record}");
+      } else {
+        assert_eq!(outcome, PushOutcome::DroppedIncoming, "{backend:?} at {record}");
+      }
     }
 
     let mut received = Vec::new();
@@ -418,7 +423,12 @@ fn crossbeam_honours_drop_oldest_by_evicting() {
   let (mut producer, mut consumer) = ends.split();
 
   for record in 0..4 {
-    assert!(producer.try_push(record).is_ok(), "DropOldest must never refuse");
+    let outcome = producer.try_push(record).expect("DropOldest must never refuse");
+    if record < CAPACITY as u32 {
+      assert_eq!(outcome, PushOutcome::Stored, "at {record}");
+    } else {
+      assert_eq!(outcome, PushOutcome::EvictedOldest, "at {record}");
+    }
   }
 
   let mut received = Vec::new();
@@ -456,10 +466,16 @@ fn a_partial_batch_push_reports_its_count_and_hands_back_the_refused_record() {
     let (mut producer, _consumer) = ends.split();
 
     let mut records = 0..5_u32;
+    let (outcome, refused) = producer.try_push_batch(&mut records).unwrap_err();
     assert_eq!(
-      producer.try_push_batch(&mut records),
-      Err((CAPACITY, 2)),
+      (outcome.stored(), refused),
+      (CAPACITY, 2),
       "{backend:?}: two went in, then record 2 was refused and handed back"
+    );
+    assert_eq!(
+      (outcome.offered(), outcome.kept(), outcome.stored(), outcome.dropped_incoming(), outcome.evicted_oldest()),
+      (CAPACITY, CAPACITY, CAPACITY, 0, 0),
+      "{backend:?}: only stored records are counted"
     );
     assert_eq!(
       records.next(),
@@ -503,7 +519,7 @@ fn a_refused_batch_push_drops_no_record_on_every_backend() {
       let mut records = (0..6).map(|id| Tracked(id, Arc::clone(&drops)));
       let outcome = producer.try_push_batch(&mut records);
       let destroyed = drops.load(Ordering::SeqCst);
-      let handed_back = outcome.map_err(|(accepted, refused)| (accepted, refused.0));
+      let handed_back = outcome.map_err(|(outcome, refused)| (outcome.stored(), refused.0));
 
       (backend, destroyed, handed_back)
     })
@@ -527,7 +543,7 @@ fn an_empty_batch_push_is_a_no_op() {
     let (mut producer, consumer) = ends.split();
 
     let mut nothing = core::iter::empty();
-    assert_eq!(producer.try_push_batch(&mut nothing), Ok(0));
+    assert_eq!(producer.try_push_batch(&mut nothing), Ok(PushBatchOutcome::ZERO));
     assert!(consumer.is_empty(), "{backend:?} published something from an empty iterator");
   }
 }
@@ -536,10 +552,10 @@ fn an_empty_batch_push_is_a_no_op() {
 /// never runs dry.
 ///
 /// This is the case the unbounded call cannot serve: the ring is full under
-/// the default `DropNewest`, so nothing refuses, and `try_push_batch` on this
-/// same input would drain `repeat` forever. The bound is a wait bound, not a
-/// kept count — every record past the ring's original two is discarded, and
-/// the consumer sees none of them.
+/// `DropNewest`, so nothing refuses, and `try_push_batch` on this same input
+/// would drain `repeat` forever. The bound is a wait bound, not a kept count —
+/// every record past the ring's original two is discarded, and the consumer
+/// sees none of them.
 #[test]
 fn a_bounded_batch_push_stops_at_the_budget_with_an_endless_iterator() {
   for backend in every_backend() {
@@ -551,11 +567,10 @@ fn a_bounded_batch_push_stops_at_the_budget_with_an_endless_iterator() {
     producer.try_push(2).unwrap();
 
     let mut endless = core::iter::repeat(9_u32);
-    assert_eq!(
-      producer.try_push_batch_bounded(&mut endless, 5),
-      Ok(5),
-      "{backend:?}: the budget ended the call, not a refusal"
-    );
+    let outcome = producer.try_push_batch_bounded(&mut endless, 5).unwrap();
+    assert_eq!(outcome.offered(), 5, "{backend:?}: the budget ended the call, not a refusal");
+    assert_eq!(outcome.kept(), 0, "{backend:?}: every record past the two was discarded");
+    assert_eq!(outcome.dropped_incoming(), 5, "{backend:?}");
 
     let mut received = Vec::new();
     assert_eq!(
@@ -582,9 +597,10 @@ fn a_bounded_batch_push_keeps_the_refusal_protocol() {
     let (mut producer, _consumer) = ends.split();
 
     let mut records = 0..10_u32;
+    let (outcome, refused) = producer.try_push_batch_bounded(&mut records, 5).unwrap_err();
     assert_eq!(
-      producer.try_push_batch_bounded(&mut records, 5),
-      Err((2, 2)),
+      (outcome.stored(), refused),
+      (2, 2),
       "{backend:?}: refusal after two records, inside the budget of five"
     );
     assert_eq!(
@@ -611,8 +627,8 @@ fn a_bounded_batch_push_leaves_the_rest_of_the_iterator() {
 
     let mut records = 0..10_u32;
     assert_eq!(
-      producer.try_push_batch_bounded(&mut records, 3),
-      Ok(3),
+      producer.try_push_batch_bounded(&mut records, 3).unwrap().stored(),
+      3,
       "{backend:?}: three went in and the budget ended the call early"
     );
     assert_eq!(
@@ -642,7 +658,7 @@ fn a_zero_budget_takes_nothing_from_the_iterator() {
     let mut records = 0..10_u32;
     assert_eq!(
       producer.try_push_batch_bounded(&mut records, 0),
-      Ok(0),
+      Ok(PushBatchOutcome::ZERO),
       "{backend:?}: a zero budget is a no-op, not an error"
     );
     assert_eq!(records.next(), Some(0), "{backend:?}: the iterator was not read");

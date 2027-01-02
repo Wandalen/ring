@@ -37,6 +37,7 @@
 #![deny(missing_docs)]
 
 use ring_core::Ring;
+use ring_types::{PushBatchOutcome, PushOutcome};
 
 /// A ring that has been given up, and can now only be split.
 ///
@@ -113,13 +114,15 @@ impl<T: Send> Producer<'_, T> {
   /// Publish one record, or hand it back.
   ///
   /// Never blocks. On a full ring the ring's own `OverflowPolicy` decides:
-  /// `Fail` returns the record, and `DropNewest` discards it and reports success,
-  /// so an `Ok` is not by itself evidence the record was kept.
+  /// `Fail` returns the record, `DropNewest` discards it and reports
+  /// [`PushOutcome::DroppedIncoming`], and `DropOldest` evicts the oldest and
+  /// reports [`PushOutcome::EvictedOldest`]. Call [`PushOutcome::is_kept`] to
+  /// tell whether the incoming record made it into the ring.
   ///
   /// # Errors
   ///
   /// Returns the record when the ring is full and the policy refuses.
-  pub fn try_push(&mut self, record: T) -> Result<(), T> {
+  pub fn try_push(&mut self, record: T) -> Result<PushOutcome, T> {
     self.inner.try_push(record)
   }
 
@@ -127,33 +130,36 @@ impl<T: Send> Producer<'_, T> {
   /// refused.
   ///
   /// The same refusal rule as [`try_push`](Self::try_push): `Err` carries what
-  /// did not go in. `Ok( n )` means nothing was refused and the iterator ran
-  /// dry. Under `DropNewest` the result is always `Ok`, and `n` counts the
-  /// records the policy discarded as well as the ones it kept.
+  /// did not go in. `Ok( outcome )` means nothing was refused and the iterator
+  /// ran dry. Under `DropNewest` the result is always `Ok`, and
+  /// `outcome.offered()` counts the records the policy discarded as well as
+  /// the ones it kept; `outcome.kept()` counts only the latter.
   ///
   /// # Errors
   ///
-  /// `( n, record )` when `n` records went in and then the ring refused
-  /// `record`. The iterator resumes after it, so `record` followed by whatever
-  /// the iterator still yields is everything that was not published, in order.
+  /// `( outcome, record )` when the records in `outcome` went in and then the
+  /// ring refused `record`. The iterator resumes after it, so `record` followed
+  /// by whatever the iterator still yields is everything that was not
+  /// published, in order.
   ///
   /// ```
   /// use ring_config::RingConfig;
   /// use ring_core::Ring;
   /// use ring_handle::Split;
-  /// use ring_types::OverflowPolicy;
   ///
-  /// let config = RingConfig::new( 4 ).unwrap().with_overflow( OverflowPolicy::Fail );
+  /// let config = RingConfig::new( 4 ).unwrap();
   /// let ring : Ring< u32 > = Ring::new( &config ).unwrap();
   /// let mut split = Split::new( ring );
   /// let mut ends = split.ends();
   /// let ( mut producer, _consumer ) = ends.split();
   ///
   /// let mut records = 0..10;
-  /// assert_eq!( producer.try_push_batch( &mut records ), Err( ( 4, 4 ) ) );
+  /// let ( outcome, refused ) = producer.try_push_batch( &mut records ).unwrap_err();
+  /// assert_eq!( outcome.stored(), 4 );
+  /// assert_eq!( refused, 4 );
   /// assert_eq!( records.next(), Some( 5 ) );
   /// ```
-  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<usize, (usize, T)> {
+  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     self.inner.try_push_batch(records)
   }
 
@@ -161,11 +167,11 @@ impl<T: Send> Producer<'_, T> {
   /// iterator has more to give.
   ///
   /// The bounded form of [`try_push_batch`](Self::try_push_batch), with the
-  /// same refusal rule and the same pitfall: `Ok( n )` means the budget or
-  /// the iterator ran out, never that the ring is drained, and under
-  /// `DropNewest` `n` counts the records the policy discarded as well as the
-  /// ones it kept. See `ring_core`'s bounded batch push for the full
-  /// contract.
+  /// same refusal rule and the same pitfall: `Ok( outcome )` means the budget
+  /// or the iterator ran out, never that the ring is drained, and under
+  /// `DropNewest` `outcome.offered()` counts the records the policy discarded
+  /// as well as the ones it kept. See `ring_core`'s bounded batch push for the
+  /// full contract.
   ///
   /// ```
   /// use ring_config::RingConfig;
@@ -179,10 +185,11 @@ impl<T: Send> Producer<'_, T> {
   /// let ( mut producer, _consumer ) = ends.split();
   ///
   /// let mut records = 0..100;
-  /// assert_eq!( producer.try_push_batch_bounded( &mut records, 3 ), Ok( 3 ) );
+  /// let outcome = producer.try_push_batch_bounded( &mut records, 3 ).unwrap();
+  /// assert_eq!( outcome.stored(), 3 );
   /// assert_eq!( records.next(), Some( 3 ), "the budget, not the ring, ended the call" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<usize, (usize, T)> {
+  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     self.inner.try_push_batch_bounded(records, max)
   }
 

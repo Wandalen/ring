@@ -86,10 +86,16 @@ impl WaitKind {
 /// overwrites unread data silently**. `DropOldest` does discard an unread item,
 /// and `ring_overflow` reports that as a loss. A publish that reports success
 /// has not always kept the item. Under `DropNewest`, `ring_core`'s `try_push`
-/// returns `Ok(())` on a full ring and discards the incoming item.
+/// returns `Ok(PushOutcome::DroppedIncoming)` on a full ring and discards the
+/// incoming item, so the kept-or-dropped bit is in the outcome rather than in
+/// whether the call succeeded.
+///
+/// The default is [`OverflowPolicy::Fail`], so an unconfigured ring hands the
+/// record back instead of discarding it. Both dropping policies are opt-in.
 ///
 /// ```
 /// use ring_types::OverflowPolicy;
+/// assert_eq!( OverflowPolicy::default(), OverflowPolicy::Fail );
 /// assert_eq!( OverflowPolicy::ALL.len(), 3 );
 /// assert!( OverflowPolicy::Fail.reports_failure() );
 /// assert!( !OverflowPolicy::DropNewest.reports_failure() );
@@ -97,11 +103,11 @@ impl WaitKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OverflowPolicy {
   /// Discard the item being published; the ring's contents are untouched.
-  #[default]
   DropNewest,
   /// Discard the oldest unread item to make room for the new one.
   DropOldest,
   /// Publish nothing and return an error, handing the decision to the caller.
+  #[default]
   Fail,
 }
 
@@ -148,8 +154,10 @@ impl OverflowPolicy {
     }
   }
 
-  /// Whether a full-ring publish under this policy loses an item without
-  /// telling the caller, which is true for both drop variants.
+  /// Whether a full-ring publish under this policy loses an item instead of
+  /// refusing it, which is true for both drop variants. The `PushOutcome`
+  /// returned on `Ok` reports which item was lost; a refusal never reaches an
+  /// outcome because it returns the record in `Err`.
   ///
   /// ```
   /// use ring_types::OverflowPolicy;

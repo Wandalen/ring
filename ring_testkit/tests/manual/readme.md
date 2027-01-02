@@ -11,7 +11,7 @@ Run from the repository root.
 
 ## M1: which reading of a run sees a dropped record?
 
-`ring_core::try_push` reports `Ok` on a full ring under
+`ring_core::try_push` reports `Ok(PushOutcome::DroppedIncoming)` on a full ring under
 `OverflowPolicy::DropNewest` and discards the record. One script runs against
 two rings differing only in that policy. It pushes eight records into a
 four-slot ring, then drains everything.

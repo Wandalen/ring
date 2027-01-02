@@ -29,10 +29,11 @@
 //! # The measurement it exists for
 //!
 //! `ring_core`'s `try_push` reports `Ok` on a full ring under
-//! `OverflowPolicy::DropNewest`. It discards the record inside the call and
-//! tells the caller it succeeded. Run one script over two rings differing
-//! only in that policy, capacity 4, eight records pushed and everything
-//! drained:
+//! `OverflowPolicy::DropNewest`, carrying `PushOutcome::DroppedIncoming`. It
+//! discards the record inside the call and returns an `Ok` outcome naming it
+//! as dropped.
+//! Run one script over two rings differing only in that policy, capacity 4,
+//! eight records pushed and everything drained:
 //!
 //! ```text
 //! Fail:       accepted=4  refused_full=4  received=[0,1,2,3]  vanished=0
@@ -141,7 +142,9 @@ pub struct Outcome {
   pub minted: u32,
   /// How many offers the ring answered with `Ok`.
   ///
-  /// **Not the same as how many it stored.** See [`Outcome::vanished`].
+  /// **Not the same as how many it stored.** Under `DropNewest` a discarded
+  /// record still returns `Ok(PushOutcome::DroppedIncoming)`, and counts here.
+  /// See [`Outcome::vanished`].
   pub accepted: usize,
   /// Offers refused because the ring was full.
   pub refused_full: usize,
@@ -175,7 +178,10 @@ impl Outcome {
   /// Records the ring accepted and neither returned nor still holds.
   ///
   /// Zero under `OverflowPolicy::Fail`, where a full ring refuses. Non-zero
-  /// under `DropNewest`, where a full ring answers `Ok` and discards.
+  /// under `DropNewest`, where a full ring answers
+  /// `Ok(PushOutcome::DroppedIncoming)` and discards. Under `DropOldest`, an
+  /// evicted unread record counts here too: it was accepted earlier and is no
+  /// longer delivered or held.
   ///
   /// This is the reading that says *records were destroyed*. `accepted` alone
   /// says the opposite, since `DropNewest` accepts strictly more. `received`
@@ -205,9 +211,9 @@ impl Outcome {
   /// # What it does not check
   ///
   /// [`Outcome::vanished`]. A destroyed record is still *placed*. `accepted`
-  /// counts the offer the ring answered `Ok` to, whether or not it kept what
-  /// was offered, so a `DropNewest` run that discarded half its input audits
-  /// clean. That is deliberate. Vanishing is what `DropNewest` is for, and an
+  /// counts every offer the ring answered `Ok` to, whether its outcome was
+  /// `Stored`, `DroppedIncoming` or `EvictedOldest`, so a `DropNewest` run
+  /// that discarded half its input audits clean. That is deliberate. Vanishing is what `DropNewest` is for, and an
   /// audit that failed on it could not be run across both policies. It also
   /// means the packaged verdict is not the whole reading. A caller who takes
   /// `audit()` and never calls `vanished()` learns nothing about the records
@@ -611,7 +617,7 @@ impl Script {
             let record = minted;
             minted += 1;
             match guard.try_push(record) {
-              Ok(()) => {
+              Ok(_outcome) => {
                 accepted += 1;
                 published.push(record);
               }
@@ -654,7 +660,7 @@ impl Script {
           let staged: Vec<u32> = staging.drain().collect();
           for record in staged {
             match guard.try_push(record) {
-              Ok(()) => {
+              Ok(_outcome) => {
                 accepted += 1;
                 published.push(record);
               }

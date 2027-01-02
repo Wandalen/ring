@@ -16,10 +16,10 @@ crossbeam = [ "ring_core/crossbeam" ]
 
 [dependencies]
 ring_core = { workspace = true }
+ring_types = { workspace = true }
 
 [dev-dependencies]
 ring_config = { workspace = true }
-ring_types = { workspace = true }
 trybuild = { workspace = true }
 
 [lints]

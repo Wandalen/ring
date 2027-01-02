@@ -6,9 +6,10 @@ Part of the `ring` family; [../readme.md](../readme.md) describes the whole.
 
 `Seq` is a publication's position in a ring's whole history, and `SlotIndex` is the wrapping slot derived from it.
 Keeping them as separate types lets a gate compare two positions a full lap apart. `Capacity` is a slot count
-validated to a power of two, `WaitKind` and `OverflowPolicy` are the two configuration enums, and `RingError` is the
-error type the ring path returns. The "no ring logic" rule means this crate owns the discriminants of `WaitKind` and
-`OverflowPolicy`, and `ring_wait` and `ring_overflow` own the handlers that act on them.
+validated to a power of two, `WaitKind` and `OverflowPolicy` are the two configuration enums, `PushOutcome` and
+`PushBatchOutcome` name what a successful push did, and `RingError` is the error type the ring path returns. The
+"no ring logic" rule means this crate owns the discriminants of `WaitKind` and `OverflowPolicy`, and `ring_wait` and
+`ring_overflow` own the handlers that act on them.
 [`tests/types_test.rs`](tests/types_test.rs) asserts the behaviour, which is also read by hand against
 [`tests/manual/readme.md`](tests/manual/readme.md). Every line is covered.
 

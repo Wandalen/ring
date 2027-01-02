@@ -7,10 +7,11 @@
 //! handlers. Given a full ring and a policy, they decide what happens and record it.
 //!
 //! A publish that reports success did not always keep the item. Under
-//! `DropNewest`, `ring_core`'s `try_push` returns `Ok(())` on a full ring and
-//! discards the incoming item. `EvictedOldest` accepts the incoming item by
-//! dropping the oldest unread one. [`Resolution`] below names what happened to
-//! the data in each case instead of leaving it to a boolean.
+//! `DropNewest`, `ring_core`'s `try_push` returns
+//! `Ok( PushOutcome::DroppedIncoming )` on a full ring and discards the
+//! incoming item. `EvictedOldest` accepts the incoming item by dropping the
+//! oldest unread one. [`Resolution`] below names what happened to the data in
+//! each case instead of leaving it to a boolean.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -42,8 +43,8 @@ use ring_types::{OverflowPolicy, RingError};
 // **No `Default`, deliberately, and the omission needs saying.** A policy
 // meeting a full ring causes every `Resolution`, so a default would be a value
 // nothing produced, an outcome asserted about a publish that never happened.
-// `OverflowPolicy` derives `Default` with `#[ default ]` on `DropNewest` and is
-// the right shape for it, because a configuration has to have a value before
+// `OverflowPolicy` derives `Default` with `#[ default ]` on `Fail` and is the
+// right shape for it, because a configuration has to have a value before
 // anything happens to it. The two declarations sit eight lines apart in two
 // crates and differ by one token, so a good-faith normalisation adding
 // `Default` here compiles and passes the whole suite. `ALL` below enforces the

@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ring_core::{Consumer, Producer};
 use ring_cursor::CursorPair;
-use ring_types::{RingError, WaitKind};
+use ring_types::{PushBatchOutcome, PushOutcome, RingError, WaitKind};
 
 /// The close flag, and the only piece of state this crate owns.
 ///
@@ -465,21 +465,27 @@ pub struct Guarded<'a, T> {
 impl<'a, T: Send> Guarded<'a, T> {
   /// Publish one record, or hand it back with the reason.
   ///
+  /// Returns the [`PushOutcome`] on success, the same as
+  /// [`ring_core::Producer::try_push`]. A dropped incoming record under
+  /// `OverflowPolicy::DropNewest` is `Ok(PushOutcome::DroppedIncoming)`, not a
+  /// refusal.
+  ///
   /// # Errors
   ///
   /// [`Refusal::Closed`] when the shutdown is closed, [`Refusal::Full`] when
   /// the ring has no room. The record comes back in both cases.
   ///
-  /// **`Full` is reachable only under `OverflowPolicy::Fail`.** Under
-  /// `DropNewest` the contract is to discard the record and report success,
-  /// so under the default a full push returns `Ok` and the record is gone.
-  /// The guard does not change that and could not. Refusing where the policy
-  /// says discard would be a different policy. Under `DropOldest` it is
-  /// unreachable too: [`ring_core::Ring::new`] rejects the policy at
-  /// construction with [`RingError::PolicyUnsupported`], and the
-  /// feature-gated crossbeam backend evicts via `force_push` and reports
-  /// success rather than refusing.
-  pub fn try_push(&mut self, record: T) -> Result<(), Refusal<T>> {
+  /// **`Full` is reachable only under `OverflowPolicy::Fail`, the default.**
+  /// Under `DropNewest` the contract is to discard the record and report
+  /// [`PushOutcome::DroppedIncoming`], so a full push returns `Ok` with that
+  /// outcome rather than `Err`. The guard does not change that and could not.
+  /// Refusing where the policy says discard would be a different policy. Under
+  /// `DropOldest` `Full` is unreachable too:
+  /// [`ring_core::Ring::new`] rejects the policy at construction with
+  /// [`RingError::PolicyUnsupported`], and the feature-gated crossbeam backend
+  /// evicts via `force_push` and reports
+  /// [`PushOutcome::EvictedOldest`] rather than refusing.
+  pub fn try_push(&mut self, record: T) -> Result<PushOutcome, Refusal<T>> {
     if self.shutdown.is_closed() {
       return Err(Refusal::Closed(record));
     }
@@ -490,22 +496,22 @@ impl<'a, T: Send> Guarded<'a, T> {
   /// was.
   ///
   /// Checks the flag once, before the first read. A closed ring accepts
-  /// nothing, so this returns `Ok( 0 )` without consuming from the iterator:
-  /// there is no record to hand back, and every record offered after the close
-  /// is still the caller's. A close during the batch does not stop it. Past
-  /// that check this is [`Producer::try_push_batch`], and its pitfall applies
-  /// unchanged.
+  /// nothing, so this returns `Ok( PushBatchOutcome::ZERO )` without consuming
+  /// from the iterator: there is no record to hand back, and every record
+  /// offered after the close is still the caller's. A close during the batch
+  /// does not stop it. Past that check this is [`Producer::try_push_batch`],
+  /// and its pitfall applies unchanged.
   ///
   /// # Errors
   ///
-  /// `( n, record )` when `n` records went in and then the ring refused
-  /// `record` for want of room, as [`Producer::try_push_batch`] documents. The
-  /// iterator resumes after `record`, so a full ring during shutdown loses
-  /// nothing. Like [`Guarded::try_push`]'s `Full`, this is unreachable under
-  /// `OverflowPolicy::DropNewest`.
-  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<usize, (usize, T)> {
+  /// `( outcome, record )` when the records in `outcome` went in and then the
+  /// ring refused `record` for want of room, as [`Producer::try_push_batch`]
+  /// documents. The iterator resumes after `record`, so a full ring during
+  /// shutdown loses nothing. Like [`Guarded::try_push`]'s `Full`, this is
+  /// unreachable under a dropping policy.
+  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     if self.shutdown.is_closed() {
-      return Ok(0);
+      return Ok(PushBatchOutcome::ZERO);
     }
     self.producer.try_push_batch(records)
   }
@@ -517,19 +523,19 @@ impl<'a, T: Send> Guarded<'a, T> {
   /// owes its scheduler a per-call budget: a shutdown push can be bounded at a
   /// batch at a time, and an endless iterator becomes a bounded wait. The
   /// close behaviour is the same as the unbounded form's: the flag is checked
-  /// once, before the first read, so this returns `Ok( 0 )` on an already
-  /// closed shutdown without consuming from the iterator, and a close during
-  /// the batch does not stop it. Past that check this is
+  /// once, before the first read, so this returns `Ok( PushBatchOutcome::ZERO )`
+  /// on an already closed shutdown without consuming from the iterator, and a
+  /// close during the batch does not stop it. Past that check this is
   /// [`ring_core::Producer::try_push_batch_bounded`], and its refusal rule and
   /// `DropNewest` pitfall apply unchanged.
   ///
   /// # Errors
   ///
-  /// `( n, record )` when `n` records went in and then the ring refused
-  /// `record` for want of room, as [`Guarded::try_push_batch`] documents. The
-  /// budget never takes a record past the refusal. Like
-  /// [`Guarded::try_push`]'s `Full`, this is unreachable under
-  /// `OverflowPolicy::DropNewest`.
+  /// `( outcome, record )` when the records in `outcome` went in and then the
+  /// ring refused `record` for want of room, as [`Guarded::try_push_batch`]
+  /// documents. The budget never takes a record past the refusal. Like
+  /// [`Guarded::try_push`]'s `Full`, this is unreachable under a dropping
+  /// policy.
   ///
   /// ```
   /// use ring_config::RingConfig;
@@ -544,12 +550,13 @@ impl<'a, T: Send> Guarded<'a, T> {
   /// let mut guarded = shutdown.guard( producer );
   ///
   /// let mut records = 0..100;
-  /// assert_eq!( guarded.try_push_batch_bounded( &mut records, 2 ), Ok( 2 ) );
+  /// let outcome = guarded.try_push_batch_bounded( &mut records, 2 ).unwrap();
+  /// assert_eq!( outcome.stored(), 2 );
   /// assert_eq!( records.next(), Some( 2 ), "the budget, not the ring, ended the call" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<usize, (usize, T)> {
+  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     if self.shutdown.is_closed() {
-      return Ok(0);
+      return Ok(PushBatchOutcome::ZERO);
     }
     self.producer.try_push_batch_bounded(records, max)
   }
@@ -567,10 +574,11 @@ impl<'a, T: Send> Guarded<'a, T> {
   /// a closed ring is blocked whatever its occupancy.
   ///
   /// **It does not predict a refusal.** Under `OverflowPolicy::DropNewest` a
-  /// blocked-by-occupancy push still returns `Ok`, having discarded the
-  /// record. Only the close half of this predicate implies a refusal; the
-  /// occupancy half inherits `free_capacity`'s advisory contract at MPSC and
-  /// crossbeam on top of that.
+  /// blocked-by-occupancy push still returns
+  /// `Ok(PushOutcome::DroppedIncoming)`, having discarded the record. Only the
+  /// close half of this predicate implies a refusal; the occupancy half
+  /// inherits `free_capacity`'s advisory contract at MPSC and crossbeam on top
+  /// of that.
   #[must_use]
   pub fn is_blocked(&self) -> bool {
     self.shutdown.is_closed() || self.producer.is_full()

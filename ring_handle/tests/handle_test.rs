@@ -37,17 +37,14 @@
 use ring_config::RingConfig;
 use ring_core::Ring;
 use ring_handle::Split;
-use ring_types::OverflowPolicy;
+use ring_types::{OverflowPolicy, PushOutcome};
 
-/// A ring of `slots` capacity, in the default (SPSC, drop-newest) configuration.
+/// A ring of `slots` capacity, in the default (SPSC, refusing) configuration.
 fn ring(slots: usize) -> Ring<u32> {
   Ring::new(&RingConfig::new(slots).unwrap()).unwrap()
 }
 
 /// A ring of `slots` capacity that refuses rather than dropping.
-///
-/// The default policy is `DropNewest`, under which a full push reports `Ok`
-/// having discarded the record, so a test *about* a refusal needs this one.
 fn refusing_ring(slots: usize) -> Ring<u32> {
   let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::Fail);
   Ring::new(&config).unwrap()
@@ -73,8 +70,8 @@ fn the_two_ends_travel_to_separate_threads() {
       while next < 32 {
         // The range restarts at `next`, so a refused record is offered again
         // on the next turn rather than lost.
-        let (Ok(moved) | Err((moved, _))) = producer.try_push_batch(&mut (next..32));
-        next += u32::try_from(moved).unwrap();
+        let (Ok(outcome) | Err((outcome, _))) = producer.try_push_batch(&mut (next..32));
+        next += u32::try_from(outcome.kept()).unwrap();
       }
     });
 
@@ -108,7 +105,7 @@ fn a_refused_push_hands_the_record_back_unchanged() {
   assert_eq!(refused, 3, "the record itself, not a copy of a description of it");
 
   assert_eq!(consumer.try_recv(), Some(1));
-  assert_eq!(producer.try_push(refused), Ok(()), "and it goes in once there is room");
+  assert_eq!(producer.try_push(refused), Ok(PushOutcome::Stored), "and it goes in once there is room");
 }
 
 /// A batch that does not fit is partially accepted, and the record that did not
@@ -124,9 +121,10 @@ fn try_push_batch_hands_back_the_record_that_did_not_fit() {
   let (mut producer, consumer) = ends.split();
 
   let mut records = 0..10;
+  let (outcome, refused) = producer.try_push_batch(&mut records).unwrap_err();
   assert_eq!(
-    producer.try_push_batch(&mut records),
-    Err((4, 4)),
+    (outcome.stored(), refused),
+    (4, 4),
     "four went in, record 4 came back"
   );
   assert_eq!(records.next(), Some(5), "and the iterator resumes after it");
@@ -143,8 +141,8 @@ fn try_push_batch_bounded_stops_at_the_budget() {
 
   let mut endless = core::iter::repeat(9);
   assert_eq!(
-    producer.try_push_batch_bounded(&mut endless, 3),
-    Ok(3),
+    producer.try_push_batch_bounded(&mut endless, 3).unwrap().stored(),
+    3,
     "the budget ended the call, not the ring"
   );
   assert_eq!(endless.next(), Some(9), "the iterator keeps everything past the budget");
@@ -161,7 +159,7 @@ fn free_capacity_and_is_full_agree() {
   assert_eq!(producer.free_capacity(), 4);
   assert!(!producer.is_full());
 
-  assert_eq!(producer.try_push_batch(&mut (0..4)), Ok(4));
+  assert_eq!(producer.try_push_batch(&mut (0..4)).unwrap().stored(), 4);
   assert_eq!(producer.free_capacity(), 0);
   assert!(producer.is_full(), "is_full is free_capacity() == 0, literally");
 }
@@ -174,7 +172,7 @@ fn try_recv_batch_moves_what_is_waiting() {
   let mut split = Split::new(ring(8));
   let mut ends = split.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..5)), Ok(5));
+  assert_eq!(producer.try_push_batch(&mut (0..5)).unwrap().stored(), 5);
   assert!(!consumer.is_empty(), "nothing was waiting, so receiving proves nothing");
 
   let mut out = Vec::new();
@@ -195,7 +193,7 @@ fn drain_is_bounded_at_the_call_that_made_it() {
   let mut split = Split::new(ring(16));
   let mut ends = split.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..3)), Ok(3));
+  assert_eq!(producer.try_push_batch(&mut (0..3)).unwrap().stored(), 3);
 
   let taken: Vec<u32> = {
     let mut drain = consumer.drain();
@@ -226,7 +224,7 @@ fn drain_stops_when_the_ring_empties_first() {
   let mut split = Split::new(ring(8));
   let mut ends = split.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..2)), Ok(2));
+  assert_eq!(producer.try_push_batch(&mut (0..2)).unwrap().stored(), 2);
 
   let mut drain = consumer.drain();
   assert_eq!(drain.next(), Some(0));
@@ -352,9 +350,9 @@ fn draining_at_the_same_point_is_deterministic() {
     let mut ends = split.ends();
     let (mut producer, mut consumer) = ends.split();
 
-    assert_eq!(producer.try_push_batch(&mut (0..5)), Ok(5));
+    assert_eq!(producer.try_push_batch(&mut (0..5)).unwrap().stored(), 5);
     let first: Vec<u32> = consumer.drain().collect();
-    assert_eq!(producer.try_push_batch(&mut (5..9)), Ok(4));
+    assert_eq!(producer.try_push_batch(&mut (5..9)).unwrap().stored(), 4);
     let second: Vec<u32> = consumer.drain().collect();
 
     first.into_iter().chain(second).collect()
@@ -386,7 +384,7 @@ fn the_in_house_backends_behave_alike() {
     let mut ends = split.ends();
     let (mut producer, mut consumer) = ends.split();
 
-    assert_eq!(producer.try_push_batch(&mut (0..8)), Ok(8), "{backend:?} took the batch");
+    assert_eq!(producer.try_push_batch(&mut (0..8)).unwrap().stored(), 8, "{backend:?} took the batch");
     assert!(producer.is_full(), "{backend:?} reports full at capacity");
     assert_eq!(producer.try_push(99).unwrap_err(), 99, "{backend:?} hands the record back");
 
@@ -409,7 +407,7 @@ fn the_crossbeam_backend_behaves_alike() {
   let mut ends = split.ends();
   let (mut producer, mut consumer) = ends.split();
 
-  assert_eq!(producer.try_push_batch(&mut (0..8)), Ok(8));
+  assert_eq!(producer.try_push_batch(&mut (0..8)).unwrap().stored(), 8);
   assert!(producer.is_full());
   assert_eq!(producer.try_push(99).unwrap_err(), 99);
 
@@ -572,7 +570,7 @@ fn debug_output_length_does_not_grow_with_item_count() {
   let mut split_many = Split::new(ring(8));
   let mut ends_many = split_many.ends();
   let (mut producer_many, consumer_many) = ends_many.split();
-  assert_eq!(producer_many.try_push_batch(&mut (0..8)), Ok(8));
+  assert_eq!(producer_many.try_push_batch(&mut (0..8)).unwrap().stored(), 8);
 
   assert_eq!(
     format!("{consumer_one:?}").len(),

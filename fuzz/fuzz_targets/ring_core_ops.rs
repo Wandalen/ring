@@ -13,7 +13,7 @@
 use libfuzzer_sys::fuzz_target;
 use ring_config::RingConfig;
 use ring_core::Ring;
-use ring_types::OverflowPolicy;
+use ring_types::{OverflowPolicy, PushOutcome};
 use std::collections::VecDeque;
 
 #[path = "common.rs"]
@@ -44,42 +44,55 @@ fuzz_target!(|data: &[u8]| {
     let room = || capacity - oracle.len();
     match reader.byte() % 5 {
       // Single push: lands when there is room; on a full ring Fail hands
-      // the record back and DropNewest discards it with success.
+      // the record back and DropNewest answers Ok(DroppedIncoming).
       0 => {
         let record = reader.intake();
         let had_room = room() > 0;
         match producer.try_push(record) {
-          Ok(()) => {
+          Ok(outcome) => {
             if had_room {
+              assert_eq!(outcome, PushOutcome::Stored);
               oracle.push_back(record);
+            } else {
+              assert_eq!(overflow, OverflowPolicy::DropNewest);
+              assert_eq!(outcome, PushOutcome::DroppedIncoming);
             }
           }
           Err(returned) => {
+            assert_eq!(overflow, OverflowPolicy::Fail);
             assert_eq!(returned, record, "a refused push must hand the record back");
             assert_eq!(room(), 0, "Fail refuses only when full");
           }
         }
       }
-      // Batch push: `Ok(n)` means the iterator ran dry with `n` landed;
-      // `Err((n, record))` hands back what did not go in. Under DropNewest
-      // a full ring still answers `Ok`, discarding the roomless tail.
+      // Batch push: `Ok(outcome)` means the iterator ran dry; `Err((outcome,
+      // record))` hands back what did not go in. Under DropNewest a full ring
+      // still answers `Ok`, with the roomless tail counted as dropped.
       1 => {
         let width = 1 + reader.byte() as usize % 16;
         let intended: Vec<u64> = (0..width).map(|_| reader.intake()).collect();
         let landable = room().min(width);
         let mut offering = intended.clone().into_iter();
         match producer.try_push_batch(&mut offering) {
-          Ok(landed) => {
+          Ok(outcome) => {
+            assert_eq!(outcome.offered(), width, "Ok means nothing was refused");
             if overflow == OverflowPolicy::Fail {
-              assert_eq!(landed, width, "Ok means nothing was refused");
+              assert_eq!(outcome.kept(), width);
+              assert_eq!(outcome.stored(), width);
+            } else {
+              assert_eq!(outcome.kept(), landable);
+              assert_eq!(outcome.stored(), landable);
+              assert_eq!(outcome.dropped_incoming(), width - landable);
             }
             oracle.extend(intended.into_iter().take(landable));
           }
-          Err((landed, record)) => {
+          Err((outcome, record)) => {
             assert_eq!(overflow, OverflowPolicy::Fail, "only Fail refuses a batch");
-            assert_eq!(landed, landable, "lands exactly what fits");
-            assert_eq!(record, intended[landed], "the refused record is the first unlanded one");
-            oracle.extend(intended.into_iter().take(landed));
+            assert_eq!(outcome.offered(), landable, "lands exactly what fits");
+            assert_eq!(outcome.kept(), landable);
+            assert_eq!(outcome.stored(), landable);
+            assert_eq!(record, intended[landable], "the refused record is the first unlanded one");
+            oracle.extend(intended.into_iter().take(landable));
           }
         }
       }
@@ -102,7 +115,10 @@ fuzz_target!(|data: &[u8]| {
         if room() == 0 {
           let record = reader.intake();
           match producer.try_push(record) {
-            Ok(()) => assert_eq!(overflow, OverflowPolicy::DropNewest),
+            Ok(outcome) => {
+              assert_eq!(overflow, OverflowPolicy::DropNewest);
+              assert_eq!(outcome, PushOutcome::DroppedIncoming);
+            }
             Err(_) => assert_eq!(overflow, OverflowPolicy::Fail),
           }
         }

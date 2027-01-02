@@ -10,10 +10,10 @@ publish = true
 
 [dependencies]
 ring_core = { workspace = true }
+ring_types = { workspace = true }
 
 [dev-dependencies]
 ring_config = { workspace = true }
-ring_types = { workspace = true }
 
 [lints]
 workspace = true

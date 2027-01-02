@@ -38,17 +38,17 @@ contradicted the expectation.
 
 ### `Ok` is not evidence a record was kept
 
-`OverflowPolicy::default()` is `DropNewest`, so the family's own documented
-idiom, a bare `RingConfig::new( n )`, produces a ring on which `try_push`
-returns `Ok` for a record it discarded. A harness that counted those `Ok`s
-would report `contract_ring` as **lossless at 256 records in a 16-slot ring**.
-It would also report it as *fast*, and correctly, because discarding is the
-cheapest thing a queue can do.
+Under `OverflowPolicy::DropNewest`, a full ring returns
+`Ok(PushOutcome::DroppedIncoming)` for a record it discarded. A harness that
+counted those `Ok`s would report `contract_ring` as **lossless at 256 records
+in a 16-slot ring**. It would also report it as *fast*, and correctly, because
+discarding is the cheapest thing a queue can do.
 
-So `Outcome::received` is drained from the ring and is the only count treated
-as truth. `reported` keeps what the API claimed, and the crate publishes the gap
-as `silently_discarded` instead of hiding it. **The trap corrupts a verdict, not
-a record**, and the verdict is what this harness exists to produce.
+The dropping policy is now opt-in (`OverflowPolicy::Fail` is the default), but
+the harness still reports `offered()` in its `reported` column and drains
+`received` from the ring as the only count treated as truth. `silently_discarded`
+publishes the gap between them instead of hiding it. **The trap corrupts a
+verdict, not a record**, and the verdict is what this harness exists to produce.
 
 ### The Contract door caps at one producer a structure that has no cap
 

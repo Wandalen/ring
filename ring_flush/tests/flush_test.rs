@@ -55,9 +55,9 @@ use ring_types::{OverflowPolicy, RingError};
 
 /// A ring that refuses rather than dropping, so a rejected flush is reachable.
 ///
-/// `RingConfig::new` defaults to `OverflowPolicy::DropNewest`, under which a
-/// full push returns `Ok` having silently discarded the record. That would
-/// make `FlushOutcome::Rejected` unreachable and the capacity check untestable.
+/// `RingConfig::new` now defaults to `OverflowPolicy::Fail`. The policy is
+/// still set explicitly here because `DropNewest` would make
+/// `FlushOutcome::Rejected` unreachable and the capacity check untestable.
 fn ring(slots: usize) -> Ring<u32> {
   let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::Fail);
   Ring::new(&config).unwrap()

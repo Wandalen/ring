@@ -38,7 +38,7 @@ the ordering constants that carry them.
 - [ ] Commit only moves forward and never past what was drained.
 - [ ] One consumer: `Consumer` stays `!Clone` and `!Sync`; new "must not compile" rules get a
       trybuild case in `ring_handle/tests/ui/`.
-- [ ] Overflow: `DropNewest` returns `Ok` for a dropped record — callers must not read `Ok` as
+- [ ] Overflow: `DropNewest` returns `Ok(PushOutcome::DroppedIncoming)` for a dropped record — callers must not read `Ok` as
       kept; `DropOldest` stays refused on in-house backends.
 
 ## Arithmetic and layout

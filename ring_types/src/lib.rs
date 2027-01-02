@@ -15,6 +15,7 @@
 //! | `id` | [`Seq`], the never-wrapping position, and [`SlotIndex`], the wrapping one |
 //! | `capacity` | [`Capacity`], a slot count validated to a power of two |
 //! | `policy` | [`WaitKind`] and [`OverflowPolicy`], the two configuration enums |
+//! | `outcome` | [`PushOutcome`] and [`PushBatchOutcome`], what a successful push did |
 //! | `error` | [`RingError`], the one error type the ring path returns |
 //!
 //! Features delivered here: the vocabulary half of the sequence-to-slot-index
@@ -33,9 +34,11 @@
 mod capacity;
 mod error;
 mod id;
+mod outcome;
 mod policy;
 
 pub use capacity::Capacity;
 pub use error::RingError;
 pub use id::{Seq, SlotIndex};
+pub use outcome::{PushBatchOutcome, PushOutcome};
 pub use policy::{OverflowPolicy, WaitKind};

@@ -65,7 +65,7 @@
 use ring_config::RingConfig;
 use ring_overflow::{Resolution, would_resolve};
 use ring_slot::TypedSlot;
-use ring_types::{Capacity, OverflowPolicy, RingError};
+use ring_types::{Capacity, OverflowPolicy, PushBatchOutcome, PushOutcome, RingError};
 
 /// Which implementation is beneath the API.
 ///
@@ -323,10 +323,13 @@ impl<'a, T: Send> Producer<'a, T> {
   /// Publish one record, or hand it back.
   ///
   /// Never blocks. On a full ring the configured [`OverflowPolicy`] decides:
-  /// `Fail` returns the record, `DropNewest` discards it and reports success.
-  /// `DropOldest` cannot arrive here. [`Ring::new`] refuses it, and
-  /// `Ring::new_crossbeam`, which exists only under the `crossbeam` feature,
-  /// is the only path that accepts it. Without that feature the policy has no
+  /// `Fail` returns the record, `DropNewest` discards it and reports
+  /// [`PushOutcome::DroppedIncoming`], and `DropOldest` evicts the oldest
+  /// unread record and reports [`PushOutcome::EvictedOldest`]. A push that put
+  /// the record in without evicting anything reports [`PushOutcome::Stored`].
+  /// `DropOldest` cannot arrive through [`Ring::new`], which refuses it;
+  /// `Ring::new_crossbeam`, which exists only under the `crossbeam` feature, is
+  /// the only path that accepts it. Without that feature the policy has no
   /// path at all, which is why the name is not a link.
   ///
   /// # Errors
@@ -335,32 +338,37 @@ impl<'a, T: Send> Producer<'a, T> {
   /// Returning the value rather than a unit error makes a refusal recoverable
   /// without a copy.
   ///
-  /// # Pitfall: `Ok` does not mean kept under `DropNewest`
+  /// # Pitfall: the outcome is the kept-or-dropped signal, not `Ok`
   ///
-  /// **Trap.** Counting each `Ok(())` as a record the ring holds.
+  /// **Trap.** Treating every `Ok` as a record the ring holds.
   ///
-  /// **Failure.** Under [`OverflowPolicy::DropNewest`], the default, the
-  /// discarded records count too. A publisher tallying `Ok`s reports throughput
-  /// it did not achieve, and only a consumer-side count shows the gap.
+  /// **Failure.** Under [`OverflowPolicy::DropNewest`], a dropped incoming
+  /// record still returns `Ok`, carrying
+  /// [`PushOutcome::DroppedIncoming`]. A publisher tallying `Ok`s reports
+  /// throughput it did not achieve, and only a consumer-side count shows the
+  /// gap. Under [`OverflowPolicy::DropOldest`], `Ok` carries
+  /// [`PushOutcome::EvictedOldest`]: the incoming record is in, and an older
+  /// unread one is gone.
   ///
-  /// **Mitigation.** Choose [`OverflowPolicy::Fail`] when a lost record matters.
-  /// Under it `Ok` does mean kept. Otherwise count on the consumer side.
+  /// **Mitigation.** Call [`PushOutcome::is_kept`] on the outcome. Under the
+  /// default [`OverflowPolicy::Fail`], `Ok` always means kept because a full
+  /// ring returns the record in `Err`.
   ///
   /// ```
   /// use ring_config::RingConfig;
   /// use ring_core::Ring;
-  /// use ring_types::OverflowPolicy;
+  /// use ring_types::{ OverflowPolicy, PushOutcome };
   ///
-  /// let config = RingConfig::new( 2 ).unwrap().with_overflow( OverflowPolicy::Fail );
+  /// let config = RingConfig::new( 2 ).unwrap();
   /// let mut ring : Ring< u8 > = Ring::new( &config ).unwrap();
   /// let mut ends = ring.ends();
   /// let ( mut producer, _consumer ) = ends.split();
   ///
-  /// producer.try_push( 1 ).unwrap();
-  /// producer.try_push( 2 ).unwrap();
+  /// assert_eq!( producer.try_push( 1 ), Ok( PushOutcome::Stored ) );
+  /// assert_eq!( producer.try_push( 2 ), Ok( PushOutcome::Stored ) );
   /// assert_eq!( producer.try_push( 3 ), Err( 3 ), "the record comes back" );
   /// ```
-  pub fn try_push(&mut self, record: T) -> Result<(), T> {
+  pub fn try_push(&mut self, record: T) -> Result<PushOutcome, T> {
     let refused = match &mut self.inner {
       ProducerInner::Spsc(producer) => producer.try_push(record),
       ProducerInner::Mpsc(producer) => {
@@ -384,17 +392,19 @@ impl<'a, T: Send> Producer<'a, T> {
       #[cfg(feature = "crossbeam")]
       ProducerInner::Crossbeam(queue) => {
         if self.overflow == OverflowPolicy::DropOldest {
-          let _evicted = queue.force_push(record);
-          return Ok(());
+          return match queue.force_push(record) {
+            Some(_evicted) => Ok(PushOutcome::EvictedOldest),
+            None => Ok(PushOutcome::Stored),
+          };
         }
         queue.push(record)
       }
     };
 
     match refused {
-      Ok(()) => Ok(()),
+      Ok(()) => Ok(PushOutcome::Stored),
       Err(record) => match would_resolve(self.overflow) {
-        Resolution::DroppedIncoming => Ok(()),
+        Resolution::DroppedIncoming => Ok(PushOutcome::DroppedIncoming),
         Resolution::EvictedOldest | Resolution::Refused => Err(record),
       },
     }
@@ -404,19 +414,26 @@ impl<'a, T: Send> Producer<'a, T> {
   /// it refused.
   ///
   /// The same refusal rule as [`Self::try_push`]: `Err` carries what did not go
-  /// in. `Ok( n )` means nothing was refused and the iterator ran dry.
+  /// in. `Ok( outcome )` means nothing was refused and the iterator ran dry, or
+  /// the budget ran out in the bounded form.
   ///
   /// Partial acceptance is the normal case. An all-or-nothing contract would
   /// need a rollback the ring cannot offer cheaply, so the records before the
   /// refusal stay published.
   ///
+  /// [`PushBatchOutcome`] counts each [`PushOutcome`] separately. Under a
+  /// dropping policy a full ring does not refuse, so `offered()` counts every
+  /// processed record while [`PushBatchOutcome::kept`] counts only those the
+  /// ring took.
+  ///
   /// # Errors
   ///
-  /// `( n, record )` under [`OverflowPolicy::Fail`], when `n` records went in
-  /// and then the ring refused `record`. The record comes back intact and the
-  /// iterator resumes after it, so `record` followed by whatever the iterator
-  /// still yields is everything this call did not publish, in order. The call
-  /// takes at most one record past what fits.
+  /// `( outcome, record )` under [`OverflowPolicy::Fail`], when the records in
+  /// `outcome` went in and then the ring refused `record`. The record comes back
+  /// intact and the iterator resumes after it, so `record` followed by whatever
+  /// the iterator still yields is everything this call did not publish, in
+  /// order. The call takes at most one record past what fits. The refused
+  /// record is in none of the outcome counts.
   ///
   /// # Invariant: a refused batch push drops no record, on every backend
   ///
@@ -428,43 +445,46 @@ impl<'a, T: Send> Producer<'a, T> {
   /// **Excluded.** Records an overflow policy discards rather than refuses.
   /// [`OverflowPolicy::DropNewest`] drops the incoming record and crossbeam's
   /// [`OverflowPolicy::DropOldest`] evicts the oldest, both inside `try_push`,
-  /// which reports success. The pitfall below covers the count that results.
+  /// which reports the outcome rather than refusing. The pitfall below covers
+  /// the count that results.
   ///
   /// **Enforced by.** `a_refused_batch_push_drops_no_record_on_every_backend`,
   /// with a payload that counts its own drops, and
   /// `a_partial_batch_push_reports_its_count_and_hands_back_the_refused_record`,
   /// which checks the record and the iterator's position as well as the count.
   ///
-  /// # Pitfall: under `DropNewest` the count is not the number of records kept
+  /// # Pitfall: under `DropNewest` the kept count is not the offered count
   ///
-  /// **Trap.** Reading `Ok( n )` as how many records the ring kept, and the
-  /// call as one that stops when the ring is full.
+  /// **Trap.** Reading the batch outcome's offered count as how many records
+  /// the ring kept, and expecting the call to stop when the ring is full.
   ///
   /// **Failure.** Under [`OverflowPolicy::DropNewest`] a full ring never
-  /// refuses. [`Self::try_push`] reports a discarded record as `Ok(())`, so this
-  /// drains the whole iterator and returns `Ok` with its length, counting every
-  /// record the ring discarded. An endless iterator never returns.
+  /// refuses. [`Self::try_push`] reports a discarded record as
+  /// `Ok(PushOutcome::DroppedIncoming)`, so this drains the whole iterator and
+  /// counts every discarded record in `offered()`. An endless iterator never
+  /// returns.
   ///
-  /// **Mitigation.** Choose [`OverflowPolicy::Fail`] when a lost record matters.
-  /// Under it the count does mean kept, and the refused record comes back.
-  /// Otherwise bound the call itself with [`Self::try_push_batch_bounded`]
-  /// and count on the consumer side.
+  /// **Mitigation.** Read [`PushBatchOutcome::kept`], which excludes the
+  /// dropped incoming records. Under the default [`OverflowPolicy::Fail`] the
+  /// offered and kept counts are equal, and the refused record comes back.
+  /// Otherwise bound the call itself with [`Self::try_push_batch_bounded`].
   ///
   /// ```
   /// use ring_config::RingConfig;
   /// use ring_core::Ring;
-  /// use ring_types::OverflowPolicy;
   ///
-  /// let config = RingConfig::new( 2 ).unwrap().with_overflow( OverflowPolicy::Fail );
+  /// let config = RingConfig::new( 2 ).unwrap();
   /// let mut ring : Ring< u8 > = Ring::new( &config ).unwrap();
   /// let mut ends = ring.ends();
   /// let ( mut producer, _consumer ) = ends.split();
   ///
   /// let mut records = [ 1, 2, 3, 4 ].into_iter();
-  /// assert_eq!( producer.try_push_batch( &mut records ), Err( ( 2, 3 ) ), "record 3 comes back" );
+  /// let ( outcome, refused ) = producer.try_push_batch( &mut records ).unwrap_err();
+  /// assert_eq!( outcome.kept(), 2 );
+  /// assert_eq!( refused, 3, "record 3 comes back" );
   /// assert_eq!( records.next(), Some( 4 ), "and the iterator resumes after it" );
   /// ```
-  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<usize, (usize, T)> {
+  pub fn try_push_batch(&mut self, records: &mut impl Iterator<Item = T>) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     self.try_push_batch_bounded(records, usize::MAX)
   }
 
@@ -478,21 +498,22 @@ impl<'a, T: Send> Producer<'a, T> {
   /// wait. [`Self::try_push_batch`] is this call with no budget.
   ///
   /// The refusal rule is unchanged: `Err` carries what did not go in, and
-  /// `Ok( n )` means the budget or the iterator ran out, whichever came first
-  /// — never that the ring is drained. `max` of `0` takes nothing and returns
-  /// `Ok( 0 )` without reading the iterator.
+  /// `Ok( outcome )` means the budget or the iterator ran out, whichever came
+  /// first — never that the ring is drained. `max` of `0` takes nothing and
+  /// returns `Ok( PushBatchOutcome::ZERO )` without reading the iterator.
   ///
   /// The budget bounds the *wait*, not the *loss*. Under a dropping policy a
-  /// full ring still discards inside [`Self::try_push`] and reports success,
-  /// so `n` still counts records the ring did not keep, exactly as
+  /// full ring still discards inside [`Self::try_push`] and reports the outcome,
+  /// so `offered()` still counts records the ring did not keep, exactly as
   /// [`Self::try_push_batch`]'s pitfall describes.
   ///
   /// # Errors
   ///
-  /// `( n, record )` under [`OverflowPolicy::Fail`], when `n` records went in
-  /// and then the ring refused `record`. The record comes back intact and the
-  /// iterator resumes after it, exactly as [`Self::try_push_batch`]. The
-  /// budget never takes a record past the refusal.
+  /// `( outcome, record )` under `OverflowPolicy::Fail`, when the records in
+  /// `outcome` went in and then the ring refused `record`. The record comes back
+  /// intact and the iterator resumes after it, exactly as
+  /// [`Self::try_push_batch`]. The budget never takes a record past the
+  /// refusal.
   ///
   /// # Invariant: a bounded batch push takes at most `max` records
   ///
@@ -521,20 +542,25 @@ impl<'a, T: Send> Producer<'a, T> {
   ///
   /// // An endless source: the budget, not the ring, ends the call.
   /// let mut endless = core::iter::repeat( 7 );
-  /// assert_eq!( producer.try_push_batch_bounded( &mut endless, 3 ), Ok( 3 ) );
+  /// let outcome = producer.try_push_batch_bounded( &mut endless, 3 ).unwrap();
+  /// assert_eq!( outcome.stored(), 3 );
   /// assert_eq!( producer.free_capacity(), 1, "three of four slots went in" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<usize, (usize, T)> {
-    let mut accepted = 0;
+  pub fn try_push_batch_bounded(
+    &mut self,
+    records: &mut impl Iterator<Item = T>,
+    max: usize,
+  ) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
+    let mut outcome = PushBatchOutcome::ZERO;
 
     for record in records.by_ref().take(max) {
-      if let Err(refused) = self.try_push(record) {
-        return Err((accepted, refused));
+      match self.try_push(record) {
+        Ok(push_outcome) => outcome.record(push_outcome),
+        Err(refused) => return Err((outcome, refused)),
       }
-      accepted += 1;
     }
 
-    Ok(accepted)
+    Ok(outcome)
   }
 
   /// Another handle onto the same ring, where the backend permits one.
@@ -654,7 +680,8 @@ impl<T: Send> Consumer<'_, T> {
   /// let mut ends = ring.ends();
   /// let ( mut producer, mut consumer ) = ends.split();
   ///
-  /// assert_eq!( producer.try_push_batch( &mut [ 1, 2, 3 ].into_iter() ), Ok( 3 ) );
+  /// let outcome = producer.try_push_batch( &mut [ 1, 2, 3 ].into_iter() ).unwrap();
+  /// assert_eq!( outcome.stored(), 3 );
   ///
   /// let mut out = Vec::new();
   /// assert_eq!( consumer.try_recv_batch( &mut out ), 3 );

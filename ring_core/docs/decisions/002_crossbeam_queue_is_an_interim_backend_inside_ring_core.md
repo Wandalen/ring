@@ -19,12 +19,12 @@ write. Both in-house rings publish through a slot reservation.
   `ring_factory` (`Factory::build_crossbeam`) and `ring_bench` forward the feature.
 - `crossbeam-queue` is declared with `default-features = false, features = ["alloc"]`, so it brings no runtime and no
   global state. `ring_core` adds no `unsafe` of its own; `ArrayQueue`'s `unsafe` stays upstream.
-- `ring_core`'s API is value-shaped to fit all three backends. `Producer::try_push` takes a `T` and
-  `Consumer::try_recv` returns one.
+- `ring_core`'s API is value-shaped to fit all three backends. `Producer::try_push` takes a `T` and returns
+  `Result<PushOutcome, T>`, and `Consumer::try_recv` returns one record or `None`.
 - Only this backend honours `OverflowPolicy::DropOldest`. `ArrayQueue::force_push` evicts the oldest record, which
-  the in-house rings cannot do without breaking exactly-once delivery. `Ring::new` rejects the policy with
-  `RingError::PolicyUnsupported` and `Ring::new_crossbeam` accepts it. A construction error beats a push that quietly
-  behaves as `DropNewest`.
+  the in-house rings cannot do without breaking exactly-once delivery, and the push reports `PushOutcome::EvictedOldest`.
+  `Ring::new` rejects the policy with `RingError::PolicyUnsupported` and `Ring::new_crossbeam` accepts it. A
+  construction error beats a push that quietly behaves as `DropNewest`.
 - The purpose is decoupling schedules, not speed. An in-house ring that consumers trust removes the need for this
   backend whether or not it is faster.
 

@@ -73,7 +73,7 @@ The other crates are just helpers for this story: `ring_types` is the shared voc
 ## 0. Foundation vocabulary
 
 ### `ring_types`. Shared ids, errors, policies. No logic. Leaf, `no_std`.
-Holds `Seq(u64)` (never-wrapping position), `SlotIndex` (wrapping position), `Capacity` (pow2-validated + `mask()`), `WaitKind::None/Spin/Yield/Park`, `OverflowPolicy::Fail/DropNewest/DropOldest`, `RingError`. Owns only discriminants. Handlers live in `ring_wait`/`ring_overflow` so a config can travel without dragging parking code.
+Holds `Seq(u64)` (never-wrapping position), `SlotIndex` (wrapping position), `Capacity` (pow2-validated + `mask()`), `WaitKind::None/Spin/Yield/Park`, `OverflowPolicy::Fail/DropNewest/DropOldest` (default `Fail`), `PushOutcome::Stored/DroppedIncoming/EvictedOldest`, `PushBatchOutcome`, `RingError`. Owns only discriminants. Handlers live in `ring_wait`/`ring_overflow` so a config can travel without dragging parking code.
 > Granny: this is the dictionary. Ticket number (`Seq` keeps counting 0,1,2... forever), box number (`SlotIndex` wraps 0..7,0..7...), how big the wall is (`Capacity`), what to do when full, how to wait. No post office logic here, just words everyone agrees on.
 ```rust
 use ring_types::{ Capacity, Seq, OverflowPolicy, WaitKind };
@@ -208,7 +208,7 @@ assert_eq!( r.len(), 3 );
 
 ### `ring_overflow`. Full-ring policy. `no_std`.
 `would_resolve(policy)->Resolution`, `Resolution::Refused/DroppedIncoming/EvictedOldest::lost_an_item()`, `ALL=[3]`. `OverflowPolicy` owns config discriminant, this owns behaviour. No `Default` on `Resolution` (nothing happened yet ⇒ no outcome).
-> Granny: "wall is full, what now?" Say no to the newcomer (`Refused/Fail`), quietly throw the newcomer away (`DropNewest`), or throw the oldest mail away to make room (`DropOldest/EvictedOldest`). Records which choice lost a letter.
+> Granny: "wall is full, what now?" Say no to the newcomer (`Refused/Fail`), throw the newcomer away (`DropNewest`, reported as `PushOutcome::DroppedIncoming`), or throw the oldest mail away to make room (`DropOldest/EvictedOldest`). Records which choice lost a letter.
 ```rust
 assert!( Resolution::DroppedIncoming.lost_an_item() );
 ```
@@ -348,7 +348,7 @@ assert!( ring_debug::check( &pair ).is_ok() );
 ```
 
 ### `ring_testkit`. Deterministic scripts.
-`Script::new(staging_cap).then(Step::Push/PushMany/Recv/RecvMany/Stage/StageMany/Flush/Close/Reopen/DrainAll).run(&mut Ring)->Outcome{received,dropped,…}` (no timing ⇒ runs compare equal; `audit()` checks conservation). Exists for the `DropNewest-Ok-but-destroyed` measurement (same counts, different records vs `Fail`).
+`Script::new(staging_cap).then(Step::Push/PushMany/Recv/RecvMany/Stage/StageMany/Flush/Close/Reopen/DrainAll).run(&mut Ring)->Outcome{received,dropped,…}` (no timing ⇒ runs compare equal; `audit()` checks conservation). Exists for the `DropNewest` `Ok(DroppedIncoming)`-but-destroyed measurement (same counts, different records vs `Fail`).
 > Granny: a recipe card: "push 8, read 3, close, sweep". Run the same card on two post offices and compare the bags letter-for-letter. No stopwatch is involved, so equal cards mean equal results. Catches sneaky "said OK but threw the letter away" behaviour.
 ```rust
 Script::new( 0 )
@@ -358,7 +358,7 @@ Script::new( 0 )
 ```
 
 ### `ring_bench`. The number.
-`Workload::new(cfg).with_records_per_producer(n)`, `Comparison::run(w)->{mutex,ring,staged}`, `fastest()->Option` (filters `is_lossless` first; fastest refuser must not win), `Outcome{offered/reported/received/dropped}`. Times write only; drain afterwards for accounting. Never asserts ranking (flaky on shared box).
+`Workload::new(cfg).with_records_per_producer(n)`, `Comparison::run(w)->{mutex,ring,staged}`, `fastest()->Option` (filters `is_lossless` first; fastest refuser must not win), `Outcome{offered/reported/received/dropped}` (`reported` is the batch `offered()` count, `received` is drained). Times write only; drain afterwards for accounting. Never asserts ranking (flaky on shared box).
 > Granny: the race track. Same pile of letters race on three bikes: plain locked box (mutex), post office (ring), notepad-then-post-office (TLS+flush). Only the write is timed; counting happens after. A bike that throws letters away is disqualified even if fastest.
 ```rust
 let c = Comparison::run(

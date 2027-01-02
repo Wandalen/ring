@@ -12,7 +12,7 @@
 //!   `OverflowPolicy` discriminants, and specifically the *absence* of an
 //!   overwrite-unread variant. The handlers are `ring_overflow`'s half.
 
-use ring_types::{Capacity, OverflowPolicy, RingError, Seq, SlotIndex, WaitKind};
+use ring_types::{Capacity, OverflowPolicy, PushBatchOutcome, PushOutcome, RingError, Seq, SlotIndex, WaitKind};
 
 // ---- Seq ------------------------------------------------------------------
 
@@ -204,12 +204,65 @@ fn overflow_policies_partition_by_reporting() {
   assert_eq!(OverflowPolicy::ALL.iter().filter(|p| p.drops_silently()).count(), 2);
 }
 
-/// The default drops the incoming item rather than evicting a queued one, so
-/// an unconfigured ring never discards data a consumer has already been
-/// promised.
+/// The default refuses rather than dropping, so an unconfigured ring never
+/// discards a record without telling the caller. Dropping is opt-in.
 #[test]
-fn overflow_policy_defaults_to_drop_newest() {
-  assert_eq!(OverflowPolicy::default(), OverflowPolicy::DropNewest);
+fn overflow_policy_defaults_to_fail() {
+  assert_eq!(OverflowPolicy::default(), OverflowPolicy::Fail);
+}
+
+// ---- PushOutcome ----------------------------------------------------------
+
+/// Every push outcome names what happened to the data, and the kept-or-dropped
+/// split separates the incoming record's fate from whether something was lost.
+#[test]
+fn push_outcome_classifies_kept_and_loss() {
+  assert_eq!(PushOutcome::ALL.len(), 3);
+  for expected in [PushOutcome::Stored, PushOutcome::DroppedIncoming, PushOutcome::EvictedOldest] {
+    assert!(PushOutcome::ALL.contains(&expected), "{expected:?} missing from ALL");
+  }
+  for outcome in PushOutcome::ALL {
+    match outcome {
+      PushOutcome::Stored | PushOutcome::DroppedIncoming | PushOutcome::EvictedOldest => {}
+    }
+  }
+
+  assert!(PushOutcome::Stored.is_kept());
+  assert!(!PushOutcome::Stored.lost_an_item());
+  assert!(!PushOutcome::DroppedIncoming.is_kept());
+  assert!(PushOutcome::DroppedIncoming.lost_an_item());
+  assert!(PushOutcome::EvictedOldest.is_kept());
+  assert!(PushOutcome::EvictedOldest.lost_an_item());
+}
+
+/// A batch outcome tallies the three per-push outcomes independently, so a
+/// dropping policy's count cannot masquerade as records kept.
+#[test]
+fn batch_outcome_tallies_outcomes_without_double_counting() {
+  let mut batch = PushBatchOutcome::ZERO;
+  assert_eq!(batch, PushBatchOutcome::default());
+  assert_eq!(batch.offered(), 0);
+  assert_eq!(batch.kept(), 0);
+
+  batch.record(PushOutcome::Stored);
+  batch.record(PushOutcome::Stored);
+  batch.record(PushOutcome::DroppedIncoming);
+  batch.record(PushOutcome::EvictedOldest);
+
+  assert_eq!(batch.stored(), 2);
+  assert_eq!(batch.dropped_incoming(), 1);
+  assert_eq!(batch.evicted_oldest(), 1);
+  assert_eq!(batch.kept(), 3);
+  assert_eq!(batch.offered(), 4);
+
+  let mut other = PushBatchOutcome::ZERO;
+  other.record(PushOutcome::DroppedIncoming);
+  batch.merge(other);
+  assert_eq!(batch.stored(), 2);
+  assert_eq!(batch.dropped_incoming(), 2);
+  assert_eq!(batch.evicted_oldest(), 1);
+  assert_eq!(batch.kept(), 3);
+  assert_eq!(batch.offered(), 5);
 }
 
 // ---- RingError ------------------------------------------------------------

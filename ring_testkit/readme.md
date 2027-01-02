@@ -44,9 +44,10 @@ builds the ring however they like and passes it to `run`. That split is why
 
 ## The measurement it is built around
 
-`ring_core::try_push` reports **`Ok` and destroys the record** when the ring is
-full under `OverflowPolicy::DropNewest`. Two rings differing only in that policy,
-each offered eight records at capacity 4, show this:
+`ring_core::try_push` reports **`Ok(PushOutcome::DroppedIncoming)` and destroys
+the record** when the ring is full under `OverflowPolicy::DropNewest`. Two rings
+differing only in that policy, each offered eight records at capacity 4, show
+this:
 
 ```
 Fail:       accepted=4 refused_full=4 received=[0, 1, 2, 3] vanished=0

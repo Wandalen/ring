@@ -18,7 +18,7 @@ description: Structured debugging for ring — a hang, a lost, duplicated or reo
 
 | Symptom | Check first |
 |---|---|
-| "Lost" record | Overflow policy. Under `DropNewest`, `try_push` returns `Ok` for a dropped record (`ring_testkit::Outcome::vanished`). Only then suspect a race |
+| "Lost" record | Overflow policy. Under `DropNewest`, `try_push` returns `Ok(PushOutcome::DroppedIncoming)` for a dropped record (`ring_testkit::Outcome::vanished`). Only then suspect a race |
 | Hang | A `Claim` dropped without publishing strands the consumer; a consumer that never commits stalls producers at `slowest + capacity`; a wait predicate that can never become true |
 | Duplicate | Commit moved backwards, or a stamp compared with `>=` so a previous lap reads as published |
 | Reorder | MPSC drains in `Seq` order; the interleaving of producers is a race and not a bug. Crossbeam order is unspecified |

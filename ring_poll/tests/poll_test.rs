@@ -47,18 +47,23 @@ use std::{
 use ring_config::RingConfig;
 use ring_core::Ring;
 use ring_poll::{Budget, PARKING_CRATES, Progress, Tick, drain_up_to, push_batch_within, push_within, recv_within};
-use ring_types::OverflowPolicy;
+use ring_types::{OverflowPolicy, PushBatchOutcome, PushOutcome};
 
-/// A ring of `slots` capacity, in the default (SPSC, drop-newest) configuration.
+/// A ring of `slots` capacity, in the default (SPSC, refusing) configuration.
 fn ring(slots: usize) -> Ring<u32> {
   Ring::new(&RingConfig::new(slots).unwrap()).unwrap()
 }
 
+/// A ring of `slots` capacity that drops the incoming record when full.
+fn dropping_ring(slots: usize) -> Ring<u32> {
+  let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::DropNewest);
+  Ring::new(&config).unwrap()
+}
+
 /// A ring of `slots` capacity that refuses rather than dropping.
 ///
-/// The default overflow policy is `DropNewest`, under which a full ring reports
-/// `Ok` and discards the record. Every test below that is *about* running out
-/// of budget uses this instead. The default's own behaviour is still tested, by
+/// The default overflow policy is `Fail`, under which a full ring returns the
+/// record. The dropping policy's own behaviour is tested by
 /// [`push_within_under_drop_newest_reports_success_and_keeps_nothing`].
 fn refusing_ring(slots: usize) -> Ring<u32> {
   let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::Fail);
@@ -267,7 +272,12 @@ fn a_large_budget_spins_rather_than_sleeping() {
   let mut ring = refusing_ring(4);
   let mut ends = ring.ends();
   let (mut producer, _consumer) = ends.split();
-  assert_eq!(push_batch_within(&mut producer, &mut (0..4), Budget::once()), Ok(4));
+  assert_eq!(
+    push_batch_within(&mut producer, &mut (0..4), Budget::once())
+      .unwrap()
+      .stored(),
+    4
+  );
 
   let started = Instant::now();
   let refused = push_within(&mut producer, 99, Budget::new(20_000));
@@ -377,7 +387,7 @@ fn push_within_publishes_when_there_is_room() {
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
 
-  assert_eq!(push_within(&mut producer, 5, Budget::once()), Ok(()));
+  assert_eq!(push_within(&mut producer, 5, Budget::once()), Ok(PushOutcome::Stored));
   assert_eq!(consumer.try_recv(), Some(5));
 }
 
@@ -407,17 +417,17 @@ fn a_multi_attempt_budget_spends_every_attempt_before_giving_up() {
   // Once there is room, the same budget succeeds, so the failure above was
   // back-pressure and not a broken retry loop.
   assert_eq!(consumer.try_recv(), Some(1));
-  assert_eq!(push_within(&mut producer, 3, Budget::new(4)), Ok(()));
+  assert_eq!(push_within(&mut producer, 3, Budget::new(4)), Ok(PushOutcome::Stored));
 }
 
-/// Under the default policy a full push reports success and keeps nothing.
+/// Under the dropping policy a full push reports `Ok(DroppedIncoming)`.
 ///
 /// This is `OverflowPolicy::DropNewest`'s behaviour, and every helper here passes
 /// it through. It was first found in `ring_shutdown`, whose `Refusal::Full` arm
 /// is unreachable for the same reason.
 #[test]
 fn push_within_under_drop_newest_reports_success_and_keeps_nothing() {
-  let mut ring = ring(2);
+  let mut ring = dropping_ring(2);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
   producer.try_push(1).unwrap();
@@ -425,8 +435,8 @@ fn push_within_under_drop_newest_reports_success_and_keeps_nothing() {
 
   assert_eq!(
     push_within(&mut producer, 3, Budget::once()),
-    Ok(()),
-    "drop-newest reports success"
+    Ok(PushOutcome::DroppedIncoming),
+    "drop-newest reports an Ok outcome naming the dropped record"
   );
 
   let mut out = Vec::new();
@@ -443,7 +453,8 @@ fn push_batch_within_publishes_the_whole_iterator_when_it_fits() {
   let mut ends = ring.ends();
   let (mut producer, consumer) = ends.split();
 
-  assert_eq!(push_batch_within(&mut producer, &mut (0..5), Budget::once()), Ok(5));
+  let outcome = push_batch_within(&mut producer, &mut (0..5), Budget::once()).unwrap();
+  assert_eq!(outcome.stored(), 5);
   assert_eq!(consumer.len(), 5);
 }
 
@@ -458,7 +469,9 @@ fn push_batch_within_stops_at_the_first_attempt_that_moves_nothing() {
   producer.try_push(2).unwrap();
 
   let mut records = 0..4;
-  assert_eq!(push_batch_within(&mut producer, &mut records, Budget::new(9)), Err((0, 0)));
+  let (outcome, refused) = push_batch_within(&mut producer, &mut records, Budget::new(9)).unwrap_err();
+  assert_eq!(outcome, PushBatchOutcome::ZERO);
+  assert_eq!(refused, 0);
   assert_eq!(records.next(), Some(1), "only the refused record left the iterator");
 }
 
@@ -477,11 +490,8 @@ fn push_batch_within_spends_its_whole_budget_while_attempts_keep_moving_records(
   let (mut producer, consumer) = ends.split();
 
   let mut records = bursts_of(2);
-  assert_eq!(
-    push_batch_within(&mut producer, &mut records, Budget::new(3)),
-    Ok(6),
-    "three attempts, one burst of two each",
-  );
+  let outcome = push_batch_within(&mut producer, &mut records, Budget::new(3)).unwrap();
+  assert_eq!(outcome.stored(), 6, "three attempts, one burst of two each");
   assert_eq!(consumer.len(), 6);
   assert_eq!(records.next(), Some(6), "and nothing was taken past the third burst");
 }
@@ -500,9 +510,10 @@ fn push_batch_within_hands_back_the_held_record_whatever_the_budget() {
     let (mut producer, consumer) = ends.split();
 
     let mut records = 0..12;
+    let (outcome, refused) = push_batch_within(&mut producer, &mut records, Budget::new(attempts)).unwrap_err();
     assert_eq!(
-      push_batch_within(&mut producer, &mut records, Budget::new(attempts)),
-      Err((4, 4)),
+      (outcome.stored(), refused),
+      (4, 4),
       "budget {attempts}: 0-3 published, 4 handed back",
     );
     assert_eq!(records.next(), Some(5), "budget {attempts}: 5 is still pending");
@@ -541,7 +552,11 @@ fn drain_up_to_stops_at_the_limit() {
   let mut ring = ring(8);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..5)), Ok(5), "the arrange filled the ring");
+  assert_eq!(
+    producer.try_push_batch(&mut (0..5)).unwrap().stored(),
+    5,
+    "the arrange filled the ring"
+  );
 
   let mut out = Vec::new();
   assert_eq!(drain_up_to(&mut consumer, &mut out, 3), 3);
@@ -555,7 +570,11 @@ fn drain_up_to_stops_when_the_ring_empties_first() {
   let mut ring = ring(8);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..2)), Ok(2), "the arrange filled the ring");
+  assert_eq!(
+    producer.try_push_batch(&mut (0..2)).unwrap().stored(),
+    2,
+    "the arrange filled the ring"
+  );
 
   let mut out = Vec::new();
   assert_eq!(drain_up_to(&mut consumer, &mut out, 10), 2);
@@ -568,7 +587,11 @@ fn drain_up_to_zero_touches_nothing() {
   let mut ring = ring(8);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut (0..3)), Ok(3), "the arrange filled the ring");
+  assert_eq!(
+    producer.try_push_batch(&mut (0..3)).unwrap().stored(),
+    3,
+    "the arrange filled the ring"
+  );
 
   let mut out = Vec::new();
   assert_eq!(drain_up_to(&mut consumer, &mut out, 0), 0);
@@ -590,7 +613,7 @@ fn a_tick_accumulates_across_its_operations() {
   assert_eq!(tick.progress(), Progress::None, "nothing has moved yet");
 
   tick.push(&mut producer, 1).unwrap();
-  assert_eq!(tick.push_batch(&mut producer, &mut (2..6)), Ok(4));
+  assert_eq!(tick.push_batch(&mut producer, &mut (2..6)).unwrap().kept(), 4);
   assert_eq!(tick.recv(&mut consumer), Some(1));
 
   let mut out = Vec::new();
@@ -638,7 +661,8 @@ fn a_tick_counts_what_arrived_and_hands_back_what_was_refused() {
 
   let mut tick = Tick::new(Budget::once());
   let mut records = 0..12;
-  assert_eq!(tick.push_batch(&mut producer, &mut records), Err((4, 4)));
+  let (outcome, refused) = tick.push_batch(&mut producer, &mut records).unwrap_err();
+  assert_eq!((outcome.stored(), refused), (4, 4));
 
   assert_eq!(tick.progress(), Progress::Made(4), "four arrived, and 4 is not among them");
   assert_eq!(records.next(), Some(5), "5 is still pending");
@@ -655,9 +679,10 @@ fn a_tick_counts_nothing_for_a_fully_refused_batch() {
 
   let mut tick = Tick::new(Budget::once());
   let mut records = 1..5;
+  let (outcome, refused) = tick.push_batch(&mut producer, &mut records).unwrap_err();
   assert_eq!(
-    tick.push_batch(&mut producer, &mut records),
-    Err((0, 1)),
+    (outcome, refused),
+    (PushBatchOutcome::ZERO, 1),
     "the ring was already full, and record 1 came back",
   );
 
@@ -682,7 +707,8 @@ fn a_reset_tick_reports_no_progress_and_keeps_its_budget() {
   // again and moves nothing, which ends the loop before the third.
   let mut tick = Tick::new(Budget::new(3));
   let mut records = 0..8;
-  assert_eq!(tick.push_batch(&mut producer, &mut records), Err((2, 2)));
+  let (outcome, refused) = tick.push_batch(&mut producer, &mut records).unwrap_err();
+  assert_eq!((outcome.stored(), refused), (2, 2));
   assert_eq!(tick.progress(), Progress::Made(2));
   assert_eq!(records.next(), Some(3), "record 2 came back, so 3 is next");
 
@@ -733,8 +759,10 @@ fn one_budget_buys_one_push_and_a_whole_batch() {
   let mut batch_ends = batch.ends();
   let (mut batch_producer, _c2) = batch_ends.split();
   assert_eq!(
-    push_batch_within(&mut batch_producer, &mut (0..4), Budget::once()),
-    Ok(4),
+    push_batch_within(&mut batch_producer, &mut (0..4), Budget::once())
+      .unwrap()
+      .stored(),
+    4,
     "one attempt, four records — the budget did not bound this",
   );
 }

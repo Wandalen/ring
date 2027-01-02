@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 
 use ring_core::{Consumer, Producer};
+use ring_types::{PushBatchOutcome, PushOutcome};
 
 /// The family crates that declare `ring_wait` as a direct dependency.
 ///
@@ -232,8 +233,9 @@ impl Progress {
 ///
 /// Returns the record on failure so the caller can decide whether to retry next
 /// tick, drop it, or route it elsewhere. That is why the signature is
-/// `Result< (), T >` rather than `Result< (), Error >`. A tick that loses the
-/// record has no third option.
+/// `Result< PushOutcome, T >` rather than `Result< (), Error >`. On success the
+/// [`PushOutcome`] says whether the ring kept the incoming record. A tick that
+/// loses the record has no third option.
 ///
 /// # Not counted by a `Tick`
 ///
@@ -245,21 +247,22 @@ impl Progress {
 /// scheduler reads is the number that took the counted path.
 ///
 /// **Under `OverflowPolicy::DropNewest` this returns `Ok` on the first attempt
-/// even when the ring is full**, having discarded the record. The policy does
-/// that, not this function.
+/// even when the ring is full**, carrying [`PushOutcome::DroppedIncoming`],
+/// having discarded the record. The policy does that, not this function.
 ///
 /// ```
 /// use ring_config::RingConfig;
 /// use ring_core::Ring;
 /// use ring_poll::{ push_within, Budget };
+/// use ring_types::PushOutcome;
 ///
 /// let mut ring : Ring< u32 > = Ring::new( &RingConfig::new( 4 ).unwrap() ).unwrap();
 /// let mut ends = ring.ends();
 /// let ( mut producer, _consumer ) = ends.split();
 ///
-/// assert!( push_within( &mut producer, 7, Budget::once() ).is_ok() );
+/// assert_eq!( push_within( &mut producer, 7, Budget::once() ), Ok( PushOutcome::Stored ) );
 /// ```
-pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: Budget) -> Result<(), T> {
+pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: Budget) -> Result<PushOutcome, T> {
   let mut held = record;
   let mut attempt = 0;
   // `while` rather than `loop` + `break` on purpose, here and at the two other
@@ -267,7 +270,7 @@ pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: B
   // edge to a region no test can enter. Measured in `tests/manual/readme.md` P4.
   while attempt < budget.attempts() {
     match producer.try_push(held) {
-      Ok(()) => return Ok(()),
+      Ok(outcome) => return Ok(outcome),
       Err(returned) => {
         held = returned;
         attempt += 1;
@@ -284,8 +287,8 @@ pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: B
 
 /// Publish from `records` in batches, retrying within `budget`, never parking.
 ///
-/// Returns `Ok( n )` when the iterator ran dry with nothing refused. Stops
-/// early on an attempt that moves nothing, because a second attempt against an
+/// Returns `Ok( outcome )` when the iterator ran dry with nothing refused. Stops
+/// early on an attempt that keeps nothing, because a second attempt against an
 /// unchanged ring can only find the same answer. The budget buys time for
 /// *another thread* to drain, not for this one to try harder.
 ///
@@ -294,12 +297,16 @@ pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: B
 /// ahead of the iterator, so retrying destroys nothing and publication order
 /// holds.
 ///
+/// The returned [`PushBatchOutcome`] is the sum of every attempt's counts.
+/// Under a dropping policy its `offered()` count includes records the policy
+/// discarded; `kept()` counts only the ones the ring took.
+///
 /// # Errors
 ///
-/// `( n, record )` when `n` records were published and `record` is still held
-/// because the budget ran out or an attempt moved nothing. The iterator resumes
-/// after `record`, so offering `record` first and then the rest of the
-/// iterator on the next frame loses nothing.
+/// `( outcome, record )` when the records in `outcome` went in and `record` is
+/// still held because the budget ran out or an attempt kept nothing. The
+/// iterator resumes after `record`, so offering `record` first and then the
+/// rest of the iterator on the next frame loses nothing.
 ///
 /// # The budget bounds rounds, not records
 ///
@@ -324,7 +331,7 @@ pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: B
 /// let ( mut producer, _consumer ) = ends.split();
 ///
 /// let published = push_batch_within( &mut producer, &mut ( 0..5 ), Budget::once() );
-/// assert_eq!( published, Ok( 5 ) );
+/// assert_eq!( published.unwrap().kept(), 5 );
 /// ```
 ///
 /// Against a full ring a bigger budget buys more refusals of the same record:
@@ -333,23 +340,24 @@ pub fn push_within<T: Send>(producer: &mut Producer<'_, T>, record: T, budget: B
 /// use ring_config::RingConfig;
 /// use ring_core::Ring;
 /// use ring_poll::{ push_batch_within, Budget };
-/// use ring_types::OverflowPolicy;
 ///
-/// let config = RingConfig::new( 4 ).unwrap().with_overflow( OverflowPolicy::Fail );
+/// let config = RingConfig::new( 4 ).unwrap();
 /// let mut ring : Ring< u32 > = Ring::new( &config ).unwrap();
 /// let mut ends = ring.ends();
 /// let ( mut producer, _consumer ) = ends.split();
 ///
 /// let mut records = 0..12;
-/// assert_eq!( push_batch_within( &mut producer, &mut records, Budget::new( 3 ) ), Err( ( 4, 4 ) ) );
+/// let ( outcome, refused ) = push_batch_within( &mut producer, &mut records, Budget::new( 3 ) ).unwrap_err();
+/// assert_eq!( outcome.stored(), 4 );
+/// assert_eq!( refused, 4 );
 /// assert_eq!( records.next(), Some( 5 ), "record 4 came back, nothing was destroyed" );
 /// ```
 pub fn push_batch_within<T: Send>(
   producer: &mut Producer<'_, T>,
   records: &mut impl Iterator<Item = T>,
   budget: Budget,
-) -> Result<usize, (usize, T)> {
-  let mut total = 0;
+) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
+  let mut total = PushBatchOutcome::ZERO;
   let mut held = None;
   let mut attempt = 0;
   while attempt < budget.attempts() {
@@ -362,8 +370,8 @@ pub fn push_batch_within<T: Send>(
         moved
       }
     };
-    total += moved;
-    if moved == 0 {
+    total.merge(moved);
+    if moved.kept() == 0 {
       break;
     }
     attempt += 1;
@@ -535,22 +543,25 @@ impl Tick {
 
   /// What this tick has moved so far, across every operation on it.
   ///
-  /// This counts arrivals only. A refused record is never in it: every
-  /// operation that can be refused hands the record back instead.
+  /// This counts records that arrived only. A refused record is never in it:
+  /// every operation that can be refused hands the record back instead. A
+  /// record discarded under `OverflowPolicy::DropNewest` is not in it either:
+  /// the push is `Ok`, but its outcome is
+  /// [`PushOutcome::DroppedIncoming`].
   #[must_use]
   pub const fn progress(&self) -> Progress {
     Progress::of(self.moved)
   }
 
-  /// [`push_within`] against this tick's budget, counting a success.
+  /// [`push_within`] against this tick's budget, counting a kept record.
   ///
   /// # Errors
   ///
   /// Returns the record when the budget ran out with the ring still full.
-  pub fn push<T: Send>(&mut self, producer: &mut Producer<'_, T>, record: T) -> Result<(), T> {
+  pub fn push<T: Send>(&mut self, producer: &mut Producer<'_, T>, record: T) -> Result<PushOutcome, T> {
     let outcome = push_within(producer, record, self.budget);
-    if outcome.is_ok() {
-      self.moved += 1;
+    if let Ok(push) = &outcome {
+      self.moved += usize::from(push.is_kept());
     }
     outcome
   }
@@ -559,17 +570,18 @@ impl Tick {
   ///
   /// # Errors
   ///
-  /// `( n, record )` when the budget ran out, or an attempt moved nothing,
-  /// with `record` refused and held. Only the `n` records that arrived are
-  /// counted. `record` is the caller's to offer again on the next frame.
+  /// `( outcome, record )` when the budget ran out, or an attempt kept nothing,
+  /// with `record` refused and held. Only the records the ring kept are
+  /// counted in the tick's progress. `record` is the caller's to offer again on
+  /// the next frame.
   pub fn push_batch<T: Send>(
     &mut self,
     producer: &mut Producer<'_, T>,
     records: &mut impl Iterator<Item = T>,
-  ) -> Result<usize, (usize, T)> {
+  ) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     let outcome = push_batch_within(producer, records, self.budget);
     let (Ok(moved) | Err((moved, _))) = &outcome;
-    self.moved += moved;
+    self.moved += moved.kept();
     outcome
   }
 

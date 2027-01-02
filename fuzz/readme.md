@@ -53,12 +53,14 @@ nearly-full ring), op 3 is `claim` + write + drop, ops 4/5 are the drains.
 
 `ring_core_ops` (`byte % 5`) drives the composed API on both backends
 (SPSC at 1 producer, MPSC at 4) under `Fail` and `DropNewest`: op 0 is
-`try_push`, op 1 is `try_push_batch` (width `1 + byte % 16`; `Ok` means the
-iterator ran dry, `Err((n, record))` hands back the first unlanded record),
-op 2 is `try_recv`, op 3 is `try_recv_batch`, op 4 probes full-ring refusal
-(`Fail` refuses, `DropNewest` discards with success). The oracle tracks
+`try_push` (returns `PushOutcome`), op 1 is `try_push_batch` (width
+`1 + byte % 16`; `Ok(outcome)` means the iterator ran dry,
+`Err((outcome, record))` hands back the first unlanded record), op 2 is
+`try_recv`, op 3 is `try_recv_batch`, op 4 probes full-ring refusal (`Fail`
+refuses, `DropNewest` returns `Ok(DroppedIncoming)`). The oracle tracks
 room, not just pushes: under `DropNewest` an `Ok` on a full ring discards,
-so only arrivals with room are remembered.
+so only arrivals with room are remembered, and batch `kept()` is checked
+against that.
 
 Invariants, checked on every step: FIFO order against a `VecDeque` oracle,
 `Full` if and only if the oracle holds `capacity` records, refused pushes

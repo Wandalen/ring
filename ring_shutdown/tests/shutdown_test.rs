@@ -40,20 +40,20 @@ use ring_config::RingConfig;
 use ring_core::Ring;
 use ring_cursor::{CursorPair, SeqCell};
 use ring_shutdown::{Refusal, Shutdown, Wake, for_space_or_close, reset, wait_for_close};
-use ring_types::{Capacity, OverflowPolicy, RingError, Seq, WaitKind};
+use ring_types::{Capacity, OverflowPolicy, PushBatchOutcome, PushOutcome, RingError, Seq, WaitKind};
 
-/// A ring of `slots` capacity, in the default (SPSC, drop-newest) configuration.
+/// A ring of `slots` capacity, in the default (SPSC, refusing) configuration.
 fn ring(slots: usize) -> Ring<u32> {
   Ring::new(&RingConfig::new(slots).unwrap()).unwrap()
 }
 
+/// A ring of `slots` capacity that drops the incoming record when full.
+fn dropping_ring(slots: usize) -> Ring<u32> {
+  let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::DropNewest);
+  Ring::new(&config).unwrap()
+}
+
 /// A ring of `slots` capacity that refuses rather than dropping.
-///
-/// The default overflow policy is `DropNewest`, under which a full ring
-/// reports `Ok` and discards the record, so [`Refusal::Full`] is unreachable
-/// there. Every test below that is *about* the `Full` arm uses this instead,
-/// and [`a_full_drop_newest_ring_reports_success_and_keeps_nothing`] covers
-/// the default's own behaviour rather than leaving it untested.
 fn refusing_ring(slots: usize) -> Ring<u32> {
   let config = RingConfig::new(slots).unwrap().with_overflow(OverflowPolicy::Fail);
   Ring::new(&config).unwrap()
@@ -77,7 +77,7 @@ fn the_three_operations_hand_back_a_ring_fit_for_the_next_run() {
   {
     let mut ends = used.ends();
     let (mut producer, mut consumer) = ends.split();
-    assert_eq!(producer.try_push_batch(&mut [10, 11, 12].into_iter()), Ok(3));
+    assert_eq!(producer.try_push_batch(&mut [10, 11, 12].into_iter()).unwrap().stored(), 3);
 
     let shutdown = Shutdown::new();
     let mut guarded = shutdown.guard(producer);
@@ -103,8 +103,8 @@ fn the_three_operations_hand_back_a_ring_fit_for_the_next_run() {
     let mut ends = ring.ends();
     let (mut producer, mut consumer) = ends.split();
     assert_eq!(
-      producer.try_push_batch(&mut script.into_iter()),
-      Ok(4),
+      producer.try_push_batch(&mut script.into_iter()).unwrap().stored(),
+      4,
       "a full capacity again"
     );
     assert!(producer.is_full(), "and exactly full, not more");
@@ -171,7 +171,7 @@ fn a_guarded_producer_refuses_a_closed_ring_and_returns_the_record() {
   let shutdown = Shutdown::new();
   let mut guarded = shutdown.guard(producer);
 
-  assert_eq!(guarded.try_push(1), Ok(()));
+  assert_eq!(guarded.try_push(1), Ok(PushOutcome::Stored));
   assert!(!guarded.is_blocked());
   assert_eq!(guarded.free_capacity(), 3);
   assert!(core::ptr::eq(guarded.shutdown(), &shutdown));
@@ -188,9 +188,9 @@ fn a_guarded_producer_refuses_a_closed_ring_and_returns_the_record() {
 
 /// A full ring refuses with `Full`, which is the arm a caller retries on.
 ///
-/// Under `OverflowPolicy::Fail` only. See
+/// Under `OverflowPolicy::Fail`, the default. See
 /// [`a_full_drop_newest_ring_reports_success_and_keeps_nothing`] for what the
-/// *default* policy does instead, which is the one that surprises people.
+/// opt-in dropping policy does instead, which is the one that surprises people.
 #[test]
 fn a_full_guarded_producer_refuses_with_the_transient_arm() {
   let mut ring = refusing_ring(2);
@@ -200,8 +200,8 @@ fn a_full_guarded_producer_refuses_with_the_transient_arm() {
   let shutdown = Shutdown::new();
   let mut guarded = shutdown.guard(producer);
 
-  assert_eq!(guarded.try_push(1), Ok(()));
-  assert_eq!(guarded.try_push(2), Ok(()));
+  assert_eq!(guarded.try_push(1), Ok(PushOutcome::Stored));
+  assert_eq!(guarded.try_push(2), Ok(PushOutcome::Stored));
   assert!(guarded.is_blocked(), "blocked by occupancy this time");
 
   let refused = guarded.try_push(3).unwrap_err();
@@ -211,28 +211,31 @@ fn a_full_guarded_producer_refuses_with_the_transient_arm() {
   assert_eq!(refused.into_record(), 3);
 }
 
-/// Under the default policy a full guarded push reports success and loses the
-/// record, with `is_blocked` true and `try_push` still returning `Ok`.
+/// Under the dropping policy a full guarded push reports `Ok(DroppedIncoming)`
+/// and loses the record, with `is_blocked` true.
 ///
-/// This is not a defect in the guard. `OverflowPolicy::DropNewest` is
-/// `RingConfig`'s default and its whole contract is to discard rather than
-/// refuse, so [`Refusal::Full`] is unreachable there. The trap is that the
-/// *close* refusal and the *full* non-refusal look nothing alike. Closing a
-/// ring makes pushes visibly fail; filling one does not.
+/// This is not a defect in the guard. `OverflowPolicy::DropNewest` is opt-in
+/// and its whole contract is to discard rather than refuse, so [`Refusal::Full`]
+/// is unreachable there. The trap was that the *close* refusal and the *full*
+/// non-refusal looked nothing alike; the outcome now names the dropped record.
 #[test]
 fn a_full_drop_newest_ring_reports_success_and_keeps_nothing() {
-  let mut ring = ring(2);
+  let mut ring = dropping_ring(2);
   let mut ends = ring.ends();
   let (producer, mut consumer) = ends.split();
 
   let shutdown = Shutdown::new();
   let mut guarded = shutdown.guard(producer);
 
-  assert_eq!(guarded.try_push(1), Ok(()));
-  assert_eq!(guarded.try_push(2), Ok(()));
+  assert_eq!(guarded.try_push(1), Ok(PushOutcome::Stored));
+  assert_eq!(guarded.try_push(2), Ok(PushOutcome::Stored));
   assert!(guarded.is_blocked(), "the ring is full");
 
-  assert_eq!(guarded.try_push(3), Ok(()), "and the push still reports success");
+  assert_eq!(
+    guarded.try_push(3),
+    Ok(PushOutcome::DroppedIncoming),
+    "and the push still reports an Ok outcome naming the drop"
+  );
 
   let stopped = shutdown.close();
   let mut recovered = Vec::new();
@@ -256,12 +259,12 @@ fn a_closed_batch_push_consumes_nothing() {
   let mut guarded = shutdown.guard(producer);
 
   let mut open_records = [1, 2, 3].into_iter();
-  assert_eq!(guarded.try_push_batch(&mut open_records), Ok(3));
+  assert_eq!(guarded.try_push_batch(&mut open_records).unwrap().stored(), 3);
 
   let _ = shutdown.close();
 
   let mut closed_records = [4, 5, 6].into_iter();
-  assert_eq!(guarded.try_push_batch(&mut closed_records), Ok(0));
+  assert_eq!(guarded.try_push_batch(&mut closed_records), Ok(PushBatchOutcome::ZERO));
   assert_eq!(closed_records.collect::<Vec<_>>(), [4, 5, 6], "nothing was taken");
 }
 
@@ -279,8 +282,8 @@ fn a_bounded_batch_push_honours_the_budget_and_the_close() {
 
   let mut endless = core::iter::repeat(7);
   assert_eq!(
-    guarded.try_push_batch_bounded(&mut endless, 4),
-    Ok(4),
+    guarded.try_push_batch_bounded(&mut endless, 4).unwrap().stored(),
+    4,
     "the budget ended the call, not the ring"
   );
   assert_eq!(endless.next(), Some(7), "the iterator keeps everything past the budget");
@@ -288,7 +291,10 @@ fn a_bounded_batch_push_honours_the_budget_and_the_close() {
   let _ = shutdown.close();
 
   let mut closed_records = [1, 2, 3].into_iter();
-  assert_eq!(guarded.try_push_batch_bounded(&mut closed_records, 2), Ok(0));
+  assert_eq!(
+    guarded.try_push_batch_bounded(&mut closed_records, 2),
+    Ok(PushBatchOutcome::ZERO)
+  );
   assert_eq!(closed_records.collect::<Vec<_>>(), [1, 2, 3], "the close took nothing");
 }
 
@@ -309,7 +315,11 @@ fn an_unguarded_producer_publishes_straight_through_a_close() {
   let _ = shutdown.close();
 
   let mut raw = guarded.into_inner();
-  assert_eq!(raw.try_push(99), Ok(()), "the raw producer does not consult the flag");
+  assert_eq!(
+    raw.try_push(99),
+    Ok(PushOutcome::Stored),
+    "the raw producer does not consult the flag"
+  );
   assert_eq!(consumer.try_recv(), Some(99));
 }
 
@@ -327,10 +337,10 @@ fn drain_all_loops_until_the_ring_is_actually_empty() {
   let (mut producer, mut consumer) = ends.split();
 
   // Fill, half-drain, refill. The tail now wraps.
-  assert_eq!(producer.try_push_batch(&mut [1, 2, 3, 4].into_iter()), Ok(4));
+  assert_eq!(producer.try_push_batch(&mut [1, 2, 3, 4].into_iter()).unwrap().stored(), 4);
   assert_eq!(consumer.try_recv(), Some(1));
   assert_eq!(consumer.try_recv(), Some(2));
-  assert_eq!(producer.try_push_batch(&mut [5, 6].into_iter()), Ok(2));
+  assert_eq!(producer.try_push_batch(&mut [5, 6].into_iter()).unwrap().stored(), 2);
 
   let shutdown = Shutdown::new();
   let stopped = shutdown.close();
@@ -352,7 +362,7 @@ fn discard_all_empties_the_ring_and_counts_what_it_dropped() {
   let mut ring = ring(4);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut [1, 2, 3].into_iter()), Ok(3));
+  assert_eq!(producer.try_push_batch(&mut [1, 2, 3].into_iter()).unwrap().stored(), 3);
 
   let shutdown = Shutdown::new();
   let stopped = shutdown.close();
@@ -368,7 +378,7 @@ fn reset_discards_and_leaves_the_ring_open() {
   let mut ring = ring(4);
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
-  assert_eq!(producer.try_push_batch(&mut [1, 2].into_iter()), Ok(2));
+  assert_eq!(producer.try_push_batch(&mut [1, 2].into_iter()).unwrap().stored(), 2);
 
   let shutdown = Shutdown::new();
   let _ = shutdown.close();
@@ -449,7 +459,7 @@ fn a_bounded_drain_separates_finishing_from_running_out() {
   let mut ends = ring.ends();
   let (mut producer, mut consumer) = ends.split();
 
-  assert_eq!(producer.try_push_batch(&mut [1, 2, 3].into_iter()), Ok(3));
+  assert_eq!(producer.try_push_batch(&mut [1, 2, 3].into_iter()).unwrap().stored(), 3);
 
   let shutdown = Shutdown::new();
   let stopped = shutdown.close();
@@ -492,7 +502,7 @@ fn closing_through_the_guards_own_accessor_stops_the_guard() {
   let shutdown = Shutdown::new();
   let mut guarded = shutdown.guard(producer);
 
-  assert_eq!(guarded.try_push(1), Ok(()));
+  assert_eq!(guarded.try_push(1), Ok(PushOutcome::Stored));
 
   // Nothing but the guard is in scope for this line. The capability arrives
   // through the accessor, and the returned token borrows the flag, not the
@@ -521,13 +531,14 @@ fn a_batch_into_a_full_refusing_ring_hands_back_the_record_that_was_refused() {
   let mut guarded = shutdown.guard(producer);
 
   let mut filling = [1, 2].into_iter();
-  assert_eq!(guarded.try_push_batch(&mut filling), Ok(2));
+  assert_eq!(guarded.try_push_batch(&mut filling).unwrap().stored(), 2);
   assert!(guarded.is_blocked(), "the ring is full and the policy is Fail");
 
   let mut overflowing = [3, 4, 5].into_iter();
+  let (outcome, refused) = guarded.try_push_batch(&mut overflowing).unwrap_err();
   assert_eq!(
-    guarded.try_push_batch(&mut overflowing),
-    Err((0, 3)),
+    (outcome, refused),
+    (PushBatchOutcome::ZERO, 3),
     "nothing was accepted, and record 3 came back"
   );
   assert_eq!(overflowing.collect::<Vec<_>>(), [4, 5], "the iterator resumes after it");
@@ -537,26 +548,28 @@ fn a_batch_into_a_full_refusing_ring_hands_back_the_record_that_was_refused() {
   assert_eq!(recovered, [1, 2]);
 }
 
-/// Under the default policy the batch count is not a count of what is stored.
+/// Under the dropping policy the batch outcome separates offered from kept.
 ///
-/// `DropNewest` makes every push report `Ok`, so nothing is ever refused and
-/// the returned number is the length of the iterator rather than the number of
-/// records the ring kept. A caller treating it as an accept-count over-reports
-/// by exactly the overflow. Here that is three claimed, one stored.
+/// `DropNewest` makes every push return an `Ok` outcome, so nothing is ever
+/// refused and `offered()` is the iterator's length while `kept()` is what the
+/// ring stored. Here that is three offered, one kept.
 #[test]
 fn a_batch_into_a_full_drop_newest_ring_counts_records_it_did_not_keep() {
-  let mut ring = ring(2);
+  let mut ring = dropping_ring(2);
   let mut ends = ring.ends();
   let (producer, mut consumer) = ends.split();
 
   let shutdown = Shutdown::new();
   let mut guarded = shutdown.guard(producer);
 
-  assert_eq!(guarded.try_push(1), Ok(()));
+  assert_eq!(guarded.try_push(1), Ok(PushOutcome::Stored));
   assert!(!guarded.is_blocked());
 
   let mut overflowing = [2, 3, 4].into_iter();
-  assert_eq!(guarded.try_push_batch(&mut overflowing), Ok(3), "three reported accepted");
+  let outcome = guarded.try_push_batch(&mut overflowing).unwrap();
+  assert_eq!(outcome.offered(), 3, "three offers returned Ok");
+  assert_eq!(outcome.kept(), 1, "one record was stored, in the single free slot");
+  assert_eq!(outcome.dropped_incoming(), 2);
   assert_eq!(overflowing.count(), 0, "and the whole iterator was consumed");
 
   let mut recovered = Vec::new();

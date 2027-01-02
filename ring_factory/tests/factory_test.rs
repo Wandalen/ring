@@ -133,7 +133,7 @@ fn capacity_reaches_the_built_ring_unchanged() {
 
 /// `overflow` reaches the built ring, and the two supported policies differ in
 /// the way `ring_core` documents: `Fail` hands the record back, `DropNewest`
-/// reports success and discards it.
+/// returns `Ok(PushOutcome::DroppedIncoming)` and discards it.
 #[test]
 fn the_overflow_policy_reaches_the_built_ring() {
   let cfg = RingConfig::new(4).expect("a power of two");
@@ -501,8 +501,9 @@ fn free_capacity<T: Send>(split: &mut Split<T>) -> usize {
 /// How many of eight pushes into a ring the producer reports as accepted.
 ///
 /// Under `Fail` this is the capacity; under `DropNewest` it is every push,
-/// because a full ring reports success and discards. That divergence is the
-/// only way the overflow field is observable from out here.
+/// because a full ring returns `Ok(PushOutcome::DroppedIncoming)` and discards.
+/// That divergence is the only way the overflow field is observable from out
+/// here.
 fn accepted_when_overfilled(cfg: RingConfig) -> usize {
   observable_profile(cfg).1
 }

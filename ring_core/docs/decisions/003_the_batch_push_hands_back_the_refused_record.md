@@ -30,13 +30,16 @@ every workload under `DropNewest`, so it never executed the refusal branch.
 
 ## Decision
 
-`try_push_batch` returns `Result<usize, (usize, T)>` instead of `usize`, and so does every layer that forwards it,
-including the exported `ring_handle::Producer::try_push_batch`.
+`try_push_batch` returns `Result<PushBatchOutcome, (PushBatchOutcome, T)>` instead of `usize`, and so does every
+layer that forwards it, including the exported `ring_handle::Producer::try_push_batch`. `PushBatchOutcome` counts
+stored, dropped-incoming and evicted-oldest records separately, so `kept()` excludes records a dropping policy
+discarded and `offered()` is the number of records taken from the iterator.
 
-- `Ok(n)`: nothing was refused, so the iterator ran dry. Under `DropNewest` the result is always `Ok`, and `n`
-  includes the records the policy discarded.
-- `Err((n, record))`: `n` records went in, then the ring refused `record`. The iterator resumes after it, so `record`
-  followed by whatever the iterator still yields is everything the call did not publish, in order.
+- `Ok(outcome)`: nothing was refused, so the iterator ran dry. Under `DropNewest` the result is always `Ok`, with
+  `offered()` counting every record and `kept()` counting only what the ring stored.
+- `Err((outcome, record))`: the records counted in `outcome` went in, then the ring refused `record`. The iterator
+  resumes after it, so `record` followed by whatever the iterator still yields is everything the call did not
+  publish, in order. The refused record is in none of `outcome`'s counts.
 
 It is built only on `try_push`'s `Err(record)`, so no backend changes and the behaviour is the same on SPSC, MPSC and
 crossbeam. The accepted path is the same loop as before. The refusal path runs at most once per call, allocates
@@ -44,8 +47,8 @@ nothing, and takes at most one record past what fits, so a refusal never drains 
 iterator.
 
 `Result` carries `#[must_use]` already. The explicit attribute the old signature had is gone, because clippy's
-`double_must_use` rejects it under `-D warnings`. A caller that wants only the count writes `Ok(n) | Err((n, _))`,
-which puts the discard where a reviewer can see it.
+`double_must_use` rejects it under `-D warnings`. A caller that wants only the kept count writes
+`Ok(outcome) | Err((outcome, _))` and reads `outcome.kept()`, which puts the discard where a reviewer can see it.
 
 ## Alternatives considered
 

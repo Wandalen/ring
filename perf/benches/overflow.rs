@@ -47,8 +47,8 @@ fn fail_retry(c: &mut Criterion) {
   group.finish();
 }
 
-/// The discarded push under `DropNewest`: success reported, the incoming
-/// record dropped, the ring unchanged.
+/// The discarded push under `DropNewest`: `Ok(DroppedIncoming)` reported, the
+/// incoming record dropped, the ring unchanged.
 fn drop_newest(c: &mut Criterion) {
   let mut group = c.benchmark_group("drop_newest");
   group.throughput(Throughput::Elements(1));

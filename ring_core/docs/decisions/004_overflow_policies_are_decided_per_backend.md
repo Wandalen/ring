@@ -18,7 +18,8 @@ depends on it.
 - `Fail` and `DropNewest` are wired on every backend through the one refusal
   rule in `Producer::try_push`: a refused claim resolves through
   `ring_overflow::would_resolve`, `Fail` hands the record back as `Err` and
-  `DropNewest` discards it as `Ok`. Both are covered by tests
+  `DropNewest` discards it as `Ok(PushOutcome::DroppedIncoming)`. `Fail` is the
+  default; the dropping policies are opt-in. Both are covered by tests
   (`drop_newest_discards_the_incoming_record_without_an_error`,
   `the_same_program_behaves_identically_on_every_backend`) and by the
   `overflow` benchmark suite (`fail_retry`, `drop_newest`).
@@ -27,8 +28,9 @@ depends on it.
   A construction error beats a push that quietly behaves as `DropNewest`: the
   caller fixes their config instead of losing records they believe kept.
 - `DropOldest` is honoured only on the interim crossbeam backend, via
-  `force_push` (`crossbeam_honours_drop_oldest_by_evicting`). When the interim
-  backend leaves, the policy needs a native implementation or a second refusal.
+  `force_push` (`crossbeam_honours_drop_oldest_by_evicting`), returning
+  `Ok(PushOutcome::EvictedOldest)` when it displaces an unread record. When the
+  interim backend leaves, the policy needs a native implementation or a second refusal.
 - `Block` and overwrite-on-full do not exist and are not planned: both are
   per-priority-class decisions the family deliberately leaves unresolved, and
   overwrite additionally violates exactly-once. A fourth variant must arrive

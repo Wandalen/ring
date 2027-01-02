@@ -355,7 +355,9 @@ fn drop_newest_discards_the_incoming_record_without_an_error() {
     let (mut producer, mut consumer) = ends.split();
 
     for record in 0..10 {
-      let outcome = producer.try_push(record).unwrap_or_else(|_| panic!("{backend:?} refused under DropNewest"));
+      let outcome = producer
+        .try_push(record)
+        .unwrap_or_else(|_| panic!("{backend:?} refused under DropNewest"));
       if record < CAPACITY as u32 {
         assert_eq!(outcome, PushOutcome::Stored, "{backend:?} at {record}");
       } else {
@@ -473,7 +475,13 @@ fn a_partial_batch_push_reports_its_count_and_hands_back_the_refused_record() {
       "{backend:?}: two went in, then record 2 was refused and handed back"
     );
     assert_eq!(
-      (outcome.offered(), outcome.kept(), outcome.stored(), outcome.dropped_incoming(), outcome.evicted_oldest()),
+      (
+        outcome.offered(),
+        outcome.kept(),
+        outcome.stored(),
+        outcome.dropped_incoming(),
+        outcome.evicted_oldest()
+      ),
       (CAPACITY, CAPACITY, CAPACITY, 0, 0),
       "{backend:?}: only stored records are counted"
     );

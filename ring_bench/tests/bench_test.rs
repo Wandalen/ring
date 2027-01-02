@@ -1365,7 +1365,11 @@ fn the_overflow_gap_never_reaches_the_accumulator_table() {
   #[cfg(feature = "crossbeam")]
   {
     let off_the_shelf = run(Candidate::OffTheShelf, &workload).unwrap();
-    assert_eq!(off_the_shelf.reported(), 256, "off_the_shelf still reports an Ok outcome for a discard");
+    assert_eq!(
+      off_the_shelf.reported(),
+      256,
+      "off_the_shelf still reports an Ok outcome for a discard"
+    );
     assert_eq!(off_the_shelf.received(), 16, "the ring holds 16");
     assert_eq!(
       off_the_shelf.table().cells()[0],

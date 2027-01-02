@@ -291,7 +291,10 @@ fn a_bounded_batch_push_honours_the_budget_and_the_close() {
   let _ = shutdown.close();
 
   let mut closed_records = [1, 2, 3].into_iter();
-  assert_eq!(guarded.try_push_batch_bounded(&mut closed_records, 2), Ok(PushBatchOutcome::ZERO));
+  assert_eq!(
+    guarded.try_push_batch_bounded(&mut closed_records, 2),
+    Ok(PushBatchOutcome::ZERO)
+  );
   assert_eq!(closed_records.collect::<Vec<_>>(), [1, 2, 3], "the close took nothing");
 }
 
@@ -312,7 +315,11 @@ fn an_unguarded_producer_publishes_straight_through_a_close() {
   let _ = shutdown.close();
 
   let mut raw = guarded.into_inner();
-  assert_eq!(raw.try_push(99), Ok(PushOutcome::Stored), "the raw producer does not consult the flag");
+  assert_eq!(
+    raw.try_push(99),
+    Ok(PushOutcome::Stored),
+    "the raw producer does not consult the flag"
+  );
   assert_eq!(consumer.try_recv(), Some(99));
 }
 

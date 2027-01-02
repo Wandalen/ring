@@ -105,7 +105,11 @@ fn a_refused_push_hands_the_record_back_unchanged() {
   assert_eq!(refused, 3, "the record itself, not a copy of a description of it");
 
   assert_eq!(consumer.try_recv(), Some(1));
-  assert_eq!(producer.try_push(refused), Ok(PushOutcome::Stored), "and it goes in once there is room");
+  assert_eq!(
+    producer.try_push(refused),
+    Ok(PushOutcome::Stored),
+    "and it goes in once there is room"
+  );
 }
 
 /// A batch that does not fit is partially accepted, and the record that did not
@@ -122,11 +126,7 @@ fn try_push_batch_hands_back_the_record_that_did_not_fit() {
 
   let mut records = 0..10;
   let (outcome, refused) = producer.try_push_batch(&mut records).unwrap_err();
-  assert_eq!(
-    (outcome.stored(), refused),
-    (4, 4),
-    "four went in, record 4 came back"
-  );
+  assert_eq!((outcome.stored(), refused), (4, 4), "four went in, record 4 came back");
   assert_eq!(records.next(), Some(5), "and the iterator resumes after it");
   assert_eq!(consumer.len(), 4);
 }
@@ -384,7 +384,11 @@ fn the_in_house_backends_behave_alike() {
     let mut ends = split.ends();
     let (mut producer, mut consumer) = ends.split();
 
-    assert_eq!(producer.try_push_batch(&mut (0..8)).unwrap().stored(), 8, "{backend:?} took the batch");
+    assert_eq!(
+      producer.try_push_batch(&mut (0..8)).unwrap().stored(),
+      8,
+      "{backend:?} took the batch"
+    );
     assert!(producer.is_full(), "{backend:?} reports full at capacity");
     assert_eq!(producer.try_push(99).unwrap_err(), 99, "{backend:?} hands the record back");
 

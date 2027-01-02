@@ -546,7 +546,11 @@ impl<'a, T: Send> Producer<'a, T> {
   /// assert_eq!( outcome.stored(), 3 );
   /// assert_eq!( producer.free_capacity(), 1, "three of four slots went in" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
+  pub fn try_push_batch_bounded(
+    &mut self,
+    records: &mut impl Iterator<Item = T>,
+    max: usize,
+  ) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     let mut outcome = PushBatchOutcome::ZERO;
 
     for record in records.by_ref().take(max) {

@@ -189,7 +189,11 @@ impl<T: Send> Producer<'_, T> {
   /// assert_eq!( outcome.stored(), 3 );
   /// assert_eq!( records.next(), Some( 3 ), "the budget, not the ring, ended the call" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
+  pub fn try_push_batch_bounded(
+    &mut self,
+    records: &mut impl Iterator<Item = T>,
+    max: usize,
+  ) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     self.inner.try_push_batch_bounded(records, max)
   }
 

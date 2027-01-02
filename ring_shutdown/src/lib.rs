@@ -554,7 +554,11 @@ impl<'a, T: Send> Guarded<'a, T> {
   /// assert_eq!( outcome.stored(), 2 );
   /// assert_eq!( records.next(), Some( 2 ), "the budget, not the ring, ended the call" );
   /// ```
-  pub fn try_push_batch_bounded(&mut self, records: &mut impl Iterator<Item = T>, max: usize) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
+  pub fn try_push_batch_bounded(
+    &mut self,
+    records: &mut impl Iterator<Item = T>,
+    max: usize,
+  ) -> Result<PushBatchOutcome, (PushBatchOutcome, T)> {
     if self.shutdown.is_closed() {
       return Ok(PushBatchOutcome::ZERO);
     }
